@@ -15,7 +15,7 @@ from collections import defaultdict
 from typing import Any, Optional
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Request, Response, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from rapidfuzz import fuzz
 from app.core.config import settings
 from app.core.database import OrderRecord, async_session_factory, save_order
@@ -40,6 +40,27 @@ from sqlalchemy import select
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/webhook", tags=["Webhooks"])
+
+_background_tasks: set[asyncio.Task] = set()
+
+
+def spawn_background_task(coro) -> asyncio.Task:
+    """Безопасный запуск фоновой корутины с защитой от преждевременной сборки мусора (GC)."""
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return task
+
+
+async def wait_pending_inbound_tasks(timeout: float = 15.0) -> None:
+    """Ожидание завершения активных обработчиков заказов перед закрытием соединений с БД и Redis."""
+    if not _background_tasks:
+        return
+    logger.info("Ожидание завершения %d активных задач обработки заказов...", len(_background_tasks))
+    done, pending = await asyncio.wait(list(_background_tasks), timeout=timeout)
+    for p in pending:
+        p.cancel()
+
 
 from contextlib import asynccontextmanager
 
@@ -153,9 +174,111 @@ FORBIDDEN_DEFAULT_SECRETS = frozenset({
     "",
     "super_secret_webhook_salt_123",
     "your_super_secret_webhook_salt_here",
+    "your_vk_secret",
+    "your_viber_auth_token",
+    "your_vk_group_token",
     "changeme",
     "secret",
 })
+
+
+def _is_valid_channel_secret(secret_val: Optional[str]) -> bool:
+    """Проверяет, что секрет канала задан и не является публичной заглушкой из .env.example."""
+    s = (secret_val or "").strip()
+    if not s or s in FORBIDDEN_DEFAULT_SECRETS:
+        return False
+    if settings.APP_ENV == "production" and len(s) < 12:
+        return False
+    return True
+
+
+def _build_inbound_safe(
+    platform: str,
+    platform_user_id: Any,
+    chat_id: Any,
+    text: Optional[str] = None,
+    voice_bytes: Optional[bytes] = None,
+    voice_url: Optional[str] = None,
+    voice_file_id: Optional[str] = None,
+    callback_data: Optional[str] = None,
+) -> Optional[InboundMessage]:
+    """Безопасная сборка InboundMessage с защитой от неперехваченного ValidationError в вебхуках."""
+    uid_str = str(platform_user_id or "").strip()
+    cid_str = str(chat_id or uid_str).strip()
+    if not uid_str or len(uid_str) > 128 or not cid_str or len(cid_str) > 128:
+        logger.warning("Отклонен вебхук %s с некорректным user_id/chat_id", platform)
+        return None
+    cb_clean = str(callback_data).strip()[:256] if callback_data is not None else None
+    vf_clean = str(voice_file_id).strip()[:256] if voice_file_id is not None else None
+    try:
+        return InboundMessage(
+            platform=platform,
+            platform_user_id=uid_str,
+            chat_id=cid_str,
+            text=text if isinstance(text, str) else None,
+            voice_bytes=voice_bytes,
+            voice_url=voice_url if isinstance(voice_url, str) else None,
+            voice_file_id=vf_clean,
+            callback_data=cb_clean,
+        )
+    except ValidationError as exc:
+        logger.warning("Ошибка валидации InboundMessage (%s): %s", platform, exc)
+        return None
+
+
+async def _verify_draft_ownership(
+    draft: Optional[dict[str, Any]],
+    platform: str,
+    platform_user_id: str,
+    chat_id: str,
+) -> tuple[bool, Optional[str]]:
+    """
+    Строгая Fail-Closed проверка прав пользователя на изменение/подтверждение черновика заказа.
+    Возвращает (allowed, counterparty_1c_id).
+    """
+    if settings.APP_ENV == "test" and not settings.REQUIRE_CLIENT_AUTH:
+        return True, None
+
+    try:
+        from app.core.database import get_client_binding
+        binding = await get_client_binding(platform, platform_user_id)
+    except Exception as exc:
+        logger.error("Ошибка БД при проверке привязки клиента (%s:%s): %s", platform, platform_user_id, exc)
+        if settings.REQUIRE_CLIENT_AUTH:
+            await dispatcher.send(OutboundMessage(
+                platform=platform,
+                chat_id=chat_id,
+                text="⚠️ <b>Временная ошибка проверки авторизации.</b> Пожалуйста, повторите попытку через пару секунд.",
+            ))
+            return False, None
+        return True, None
+
+    if settings.REQUIRE_CLIENT_AUTH and not binding:
+        await dispatcher.send(OutboundMessage(
+            platform=platform,
+            chat_id=chat_id,
+            text="🔒 <b>Доступ заблокирован:</b> ваш аккаунт не привязан к действующему контрагенту.",
+        ))
+        return False, None
+
+    if draft:
+        creator_uid = draft.get("creator_user_id")
+        if creator_uid and str(creator_uid) != str(platform_user_id) and settings.REQUIRE_CLIENT_AUTH:
+            try:
+                from app.core.database import get_client_binding
+                creator_binding = await get_client_binding(platform, str(creator_uid))
+                if not creator_binding or not binding or creator_binding.counterparty_1c_id != binding.counterparty_1c_id:
+                    await dispatcher.send(OutboundMessage(
+                        platform=platform,
+                        chat_id=chat_id,
+                        text="⛔ <b>Ошибка доступа:</b> вы не можете изменять или подтверждать заказ, созданный сотрудником другого контрагента.",
+                    ))
+                    return False, None
+            except Exception as exc:
+                logger.error("Ошибка БД при сверке creator_user_id: %s", exc)
+                return False, None
+
+    return True, (binding.counterparty_1c_id if binding and binding.counterparty_1c_id else None)
 
 
 def verify_webhook_auth(
@@ -547,7 +670,13 @@ async def _apply_cart_update(
     matched_it = MatchedItem.model_validate(items[idx])
     target_unit = unit_str or matched_it.raw_unit or matched_it.base_unit
     re_matched = await catalog_matcher.match_order_async([
-        RawItem(raw_name=matched_it.catalog_name or matched_it.raw_name, quantity=new_qty, unit=target_unit, note=matched_it.note)
+        RawItem(
+            raw_name=matched_it.catalog_name or matched_it.raw_name,
+            quantity=new_qty,
+            unit=target_unit,
+            note=matched_it.note,
+            target_sku_id=matched_it.sku_id,
+        )
     ])
     if not re_matched:
         return False
@@ -573,7 +702,14 @@ async def _apply_analog_swap(
     old = items[target_idx]
     analog_name, qty = old["suggested_analog_name"], old["final_quantity"]
     unit = old.get("suggested_analog_unit") or old["base_unit"]
-    re_matched = await catalog_matcher.match_order_async([RawItem(raw_name=analog_name, quantity=qty, unit=unit)])
+    re_matched = await catalog_matcher.match_order_async([
+        RawItem(
+            raw_name=analog_name,
+            quantity=qty,
+            unit=unit,
+            target_sku_id=old.get("suggested_analog_sku"),
+        )
+    ])
     if not re_matched:
         return False
 
@@ -623,7 +759,14 @@ async def _apply_round_pack(
 
     old = items[target_idx]
     new_qty, target_name, unit = float(old["suggested_pack_quantity"]), (old.get("catalog_name") or old["raw_name"]), old["base_unit"]
-    re_matched = await catalog_matcher.match_order_async([RawItem(raw_name=target_name, quantity=new_qty, unit=unit)])
+    re_matched = await catalog_matcher.match_order_async([
+        RawItem(
+            raw_name=target_name,
+            quantity=new_qty,
+            unit=unit,
+            target_sku_id=old.get("sku_id"),
+        )
+    ])
     if not re_matched:
         return False
 
@@ -711,24 +854,9 @@ async def execute_order_confirmation(
             await dispatcher.send(OutboundMessage(platform=platform, chat_id=chat_id, text="⚠️ <b>Корзина пуста или устарела.</b> Отправьте состав заказа заново."))
             return
 
-        client_1c_id = None
-        try:
-            from app.core.database import get_client_binding
-            binding = await get_client_binding(platform, platform_user_id)
-            creator_uid = draft.get("creator_user_id")
-            if creator_uid and creator_uid != platform_user_id and settings.REQUIRE_CLIENT_AUTH:
-                creator_binding = await get_client_binding(platform, str(creator_uid))
-                if creator_binding and binding and creator_binding.counterparty_1c_id != binding.counterparty_1c_id:
-                    await dispatcher.send(OutboundMessage(
-                        platform=platform,
-                        chat_id=chat_id,
-                        text="⛔ <b>Ошибка доступа:</b> вы не можете подтвердить заказ, созданный сотрудником другого контрагента.",
-                    ))
-                    return
-            if binding and binding.counterparty_1c_id:
-                client_1c_id = binding.counterparty_1c_id
-        except Exception as bind_err:
-            logger.warning("Не удалось получить привязку клиента для 1С: %s", bind_err)
+        allowed, client_1c_id = await _verify_draft_ownership(draft, platform, platform_user_id, chat_id)
+        if not allowed:
+            return
 
         all_items = [MatchedItem.model_validate(it) for it in draft["matched_items"]]
 
@@ -921,6 +1049,11 @@ async def try_handle_cart_edit(
     items = draft.get("matched_items", [])
     if not items:
         return False
+
+    if draft and platform_user_id:
+        allowed, _ = await _verify_draft_ownership(draft, platform, platform_user_id, chat_id)
+        if not allowed:
+            return True
 
     if m := re.match(r"^(?:удали|убери|минус|вычеркни|сними)\s+(?:поз(?:ицию)?\s*)?#?(\d+)$", raw_lower):
         try:
@@ -1149,7 +1282,7 @@ async def _download_audio(url: str) -> bytes | None:
 
         max_bytes = 20 * 1024 * 1024
         async with asyncio.timeout(25.0):
-            async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+            async with httpx.AsyncClient(timeout=10.0, follow_redirects=False, trust_env=False) as client:
                 async with client.stream("GET", url, headers=headers) as resp:
                     # Защита от DNS Rebinding (TOCTOU): проверяем реальный IP подключенного сокета
                     network_stream = resp.extensions.get("network_stream")
@@ -1277,6 +1410,11 @@ async def _process_inbound_core_impl(inbound: InboundMessage) -> None:
                 await execute_order_confirmation(session_id, platform, chat_id, inbound.platform_user_id)
                 return
             if action == "copilot:cancel":
+                draft = await redis_client.get_order_draft(session_id)
+                if draft:
+                    allowed, _ = await _verify_draft_ownership(draft, platform, inbound.platform_user_id, chat_id)
+                    if not allowed:
+                        return
                 await _handle_cancel_command(session_id, platform, chat_id)
                 return
             if action == "copilot:predict":
@@ -1290,6 +1428,9 @@ async def _process_inbound_core_impl(inbound: InboundMessage) -> None:
                     del_idx = int(raw_idx_str) - 1
                     draft = await redis_client.get_order_draft(session_id)
                     if draft and draft.get("matched_items"):
+                        allowed, _ = await _verify_draft_ownership(draft, platform, inbound.platform_user_id, chat_id)
+                        if not allowed:
+                            return
                         if not await _apply_cart_delete(session_id, platform, chat_id, draft, del_idx):
                             await dispatcher.send(OutboundMessage(
                                 platform=platform,
@@ -1314,6 +1455,9 @@ async def _process_inbound_core_impl(inbound: InboundMessage) -> None:
                         return
                     idx = int(raw_idx_str) - 1
                     if (draft := await redis_client.get_order_draft(session_id)) and draft.get("matched_items"):
+                        allowed, _ = await _verify_draft_ownership(draft, platform, inbound.platform_user_id, chat_id)
+                        if not allowed:
+                            return
                         if await _apply_analog_swap(session_id, platform, chat_id, draft, idx):
                             return
                 except Exception as exc:
@@ -1325,6 +1469,9 @@ async def _process_inbound_core_impl(inbound: InboundMessage) -> None:
                         return
                     idx = int(raw_idx_str) - 1
                     if (draft := await redis_client.get_order_draft(session_id)) and draft.get("matched_items"):
+                        allowed, _ = await _verify_draft_ownership(draft, platform, inbound.platform_user_id, chat_id)
+                        if not allowed:
+                            return
                         if await _apply_round_pack(session_id, platform, chat_id, draft, idx):
                             return
                 except Exception as exc:
@@ -1442,7 +1589,7 @@ async def _process_inbound_core_impl(inbound: InboundMessage) -> None:
             return
 
         if order_text in ("/predict", "predict", "✨ Собрать идеальный заказ"):
-            await _handle_predict_command(session_id, platform, chat_id)
+            await _handle_predict_command(session_id, platform, chat_id, inbound.platform_user_id)
             return
 
         draft = await redis_client.get_order_draft(session_id)
@@ -1463,6 +1610,9 @@ async def _process_inbound_core_impl(inbound: InboundMessage) -> None:
 
         is_appended = False
         if draft and draft.get("matched_items"):
+            allowed, _ = await _verify_draft_ownership(draft, platform, inbound.platform_user_id, chat_id)
+            if not allowed:
+                return
             existing_items = [MatchedItem.model_validate(it) for it in draft["matched_items"]]
             matched_items = _merge_items(existing_items, matched_items)
             is_appended = True
@@ -1532,9 +1682,9 @@ async def telegram_webhook(request: Request) -> dict[str, Any]:
                             await cl.post(f"https://api.telegram.org/bot{settings.TELEGRAM_BOT_TOKEN}/answerCallbackQuery", json={"callback_query_id": cid})
                     except Exception:
                         pass
-                asyncio.create_task(_ack_tg_cb())
+                spawn_background_task(_ack_tg_cb())
             if u_id:
-                inbound = InboundMessage(
+                inbound = _build_inbound_safe(
                     platform="telegram", platform_user_id=u_id, chat_id=chat_id, callback_data=cb.get("data")
                 )
 
@@ -1548,7 +1698,7 @@ async def telegram_webhook(request: Request) -> dict[str, Any]:
             file_id = str(voice.get("file_id"))[:256] if isinstance(voice, dict) and voice.get("file_id") else None
             text = msg.get("text") or msg.get("caption")
             if u_id:
-                inbound = InboundMessage(
+                inbound = _build_inbound_safe(
                     platform="telegram",
                     platform_user_id=u_id,
                     chat_id=chat_id,
@@ -1561,7 +1711,7 @@ async def telegram_webhook(request: Request) -> dict[str, Any]:
         if settings.APP_ENV == "test":
             await process_inbound_core(inbound)
         else:
-            asyncio.create_task(process_inbound_core(inbound))
+            spawn_background_task(process_inbound_core(inbound))
 
     return {"ok": True}
 
@@ -1580,6 +1730,9 @@ async def vk_webhook(request: Request) -> Response:
     event_type = data.get("type")
     if event_type == "confirmation":
         if settings.APP_ENV != "test" and settings.VK_SECRET_KEY:
+            if not _is_valid_channel_secret(settings.VK_SECRET_KEY):
+                logger.critical("Запрос VK отклонен: используется небезопасный дефолтный VK_SECRET_KEY!")
+                raise HTTPException(status_code=500, detail="Insecure VK_SECRET_KEY configuration")
             provided_secret = str(data.get("secret") or "")
             if not hmac.compare_digest(provided_secret, settings.VK_SECRET_KEY):
                 raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid VK secret")
@@ -1590,6 +1743,9 @@ async def vk_webhook(request: Request) -> Response:
         return Response(content=settings.VK_CONFIRMATION_CODE or "", media_type="text/plain")
 
     if settings.VK_SECRET_KEY:
+        if settings.APP_ENV != "test" and not _is_valid_channel_secret(settings.VK_SECRET_KEY):
+            logger.critical("Запрос VK отклонен: используется небезопасный дефолтный VK_SECRET_KEY!")
+            raise HTTPException(status_code=500, detail="Insecure VK_SECRET_KEY configuration")
         provided_secret = str(data.get("secret") or "")
         if not hmac.compare_digest(provided_secret, settings.VK_SECRET_KEY):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid VK secret")
@@ -1622,7 +1778,7 @@ async def vk_webhook(request: Request) -> Response:
                     if voice_url:
                         break
         if uid:
-            inbound = InboundMessage(
+            inbound = _build_inbound_safe(
                 platform="vk", platform_user_id=uid, chat_id=peer_id, text=msg.get("text", ""), voice_url=voice_url
             )
 
@@ -1644,7 +1800,7 @@ async def vk_webhook(request: Request) -> Response:
                             )
                     except Exception:
                         pass
-                asyncio.create_task(_ack_vk_event())
+                spawn_background_task(_ack_vk_event())
         raw_payload = obj.get("payload")
         action = None
         if isinstance(raw_payload, str):
@@ -1659,7 +1815,7 @@ async def vk_webhook(request: Request) -> Response:
             action = str(raw_payload)
 
         if uid:
-            inbound = InboundMessage(
+            inbound = _build_inbound_safe(
                 platform="vk", platform_user_id=uid, chat_id=peer_id, callback_data=action
             )
 
@@ -1667,7 +1823,7 @@ async def vk_webhook(request: Request) -> Response:
         if settings.APP_ENV == "test":
             await process_inbound_core(inbound)
         else:
-            asyncio.create_task(process_inbound_core(inbound))
+            spawn_background_task(process_inbound_core(inbound))
 
     return Response(content="ok", media_type="text/plain")
 
@@ -1721,13 +1877,14 @@ async def whatsapp_webhook(request: Request) -> dict[str, str]:
             text = btn.get("selectedDisplayText") or btn.get("selectedButtonText") or callback_data
 
     if sender_id and (text or voice_url or callback_data):
-        inbound = InboundMessage(
+        inbound = _build_inbound_safe(
             platform="whatsapp", platform_user_id=sender_id, chat_id=chat_id, text=text, voice_url=voice_url, callback_data=callback_data
         )
-        if settings.APP_ENV == "test":
-            await process_inbound_core(inbound)
-        else:
-            asyncio.create_task(process_inbound_core(inbound))
+        if inbound:
+            if settings.APP_ENV == "test":
+                await process_inbound_core(inbound)
+            else:
+                spawn_background_task(process_inbound_core(inbound))
 
     return {"status": "ok"}
 
@@ -1741,6 +1898,9 @@ async def viber_webhook(
     raw_body = await request.body()
 
     if settings.VIBER_AUTH_TOKEN:
+        if settings.APP_ENV != "test" and not _is_valid_channel_secret(settings.VIBER_AUTH_TOKEN):
+            logger.critical("Запрос Viber отклонен: используется небезопасный дефолтный VIBER_AUTH_TOKEN!")
+            raise HTTPException(status_code=500, detail="Insecure VIBER_AUTH_TOKEN configuration")
         if not x_viber_content_signature:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Missing Viber signature header")
         sig = hmac.new(settings.VIBER_AUTH_TOKEN.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
@@ -1772,13 +1932,14 @@ async def viber_webhook(
             msg = {}
         voice_url = msg.get("media") if msg.get("type") in ("voice", "audio", "file") else None
         if uid:
-            inbound = InboundMessage(
+            inbound = _build_inbound_safe(
                 platform="viber", platform_user_id=uid, chat_id=uid, text=msg.get("text"), voice_url=voice_url
             )
-            if settings.APP_ENV == "test":
-                await process_inbound_core(inbound)
-            else:
-                asyncio.create_task(process_inbound_core(inbound))
+            if inbound:
+                if settings.APP_ENV == "test":
+                    await process_inbound_core(inbound)
+                else:
+                    spawn_background_task(process_inbound_core(inbound))
 
     return {"status": 0}
 
@@ -1850,7 +2011,7 @@ async def max_webhook(request: Request) -> dict[str, str]:
         voice_url = data.get("voice_url") or data.get("audio_url")
         callback_data = data.get("payload") or data.get("callback_data")
 
-    inbound = InboundMessage(
+    inbound = _build_inbound_safe(
         platform="max",
         platform_user_id=uid,
         chat_id=chat_id,
@@ -1858,10 +2019,11 @@ async def max_webhook(request: Request) -> dict[str, str]:
         voice_url=voice_url,
         callback_data=callback_data,
     )
-    if settings.APP_ENV == "test":
-        await process_inbound_core(inbound)
-    else:
-        asyncio.create_task(process_inbound_core(inbound))
+    if inbound:
+        if settings.APP_ENV == "test":
+            await process_inbound_core(inbound)
+        else:
+            spawn_background_task(process_inbound_core(inbound))
 
     return {"status": "ok"}
 

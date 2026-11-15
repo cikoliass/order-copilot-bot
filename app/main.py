@@ -7,7 +7,15 @@ from typing import Any
 import httpx
 from fastapi import FastAPI, HTTPException, status, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from app.api.gateway import _is_duplicate_update_async, process_inbound_core, router as gateway_router
+from app.api.gateway import (
+    _build_inbound_safe,
+    _is_duplicate_update_async,
+    process_inbound_core,
+    router as gateway_router,
+    spawn_background_task,
+    wait_pending_inbound_tasks,
+)
+from app.services.dispatcher import _redact_dispatcher_secrets
 from app.core.config import settings
 from app.core.database import engine, get_pending_outbox_entries, init_db
 from app.core.redis_client import redis_client
@@ -84,9 +92,11 @@ async def _run_vk_polling_bridge(token: str) -> None:
                                  for att in msg.get("attachments", []) if att.get("type") in ("audio_message", "doc")),
                                 None,
                             )
-                            asyncio.create_task(process_inbound_core(InboundMessage(
+                            inb = _build_inbound_safe(
                                 platform="vk", platform_user_id=uid, chat_id=str(msg.get("peer_id", uid)), text=msg.get("text", ""), voice_url=voice_url
-                            )))
+                            )
+                            if inb:
+                                spawn_background_task(process_inbound_core(inb))
                         elif ev_type == "message_event":
                             uid = str(obj.get("user_id", ""))
                             peer_id = str(obj.get("peer_id", uid))
@@ -111,9 +121,11 @@ async def _run_vk_polling_bridge(token: str) -> None:
                                     action = raw_p
                             elif isinstance(raw_p, dict):
                                 action = raw_p.get("action")
-                            asyncio.create_task(process_inbound_core(InboundMessage(
+                            inb = _build_inbound_safe(
                                 platform="vk", platform_user_id=uid, chat_id=peer_id, callback_data=action
-                            )))
+                            )
+                            if inb:
+                                spawn_background_task(process_inbound_core(inb))
                 except asyncio.CancelledError:
                     break
                 except Exception as exc:
@@ -250,31 +262,33 @@ async def _run_whatsapp_polling_bridge(instance_id: str, token: str) -> None:
                                     text = btn.get("selectedDisplayText") or btn.get("selectedButtonText") or callback_data
 
                                 if sender_id and (text or voice_url or callback_data):
-                                    asyncio.create_task(process_inbound_core(InboundMessage(
+                                    inb = _build_inbound_safe(
                                         platform="whatsapp", platform_user_id=sender_id, chat_id=chat_id, text=text, voice_url=voice_url, callback_data=callback_data
-                                    )))
+                                    )
+                                    if inb:
+                                        spawn_background_task(process_inbound_core(inb))
 
                             try:
                                 await client.delete(f"{url_del}/{receipt_id}")
                             except Exception as del_exc:
-                                logger.warning("Ошибка удаления уведомления WhatsApp %s: %s", receipt_id, del_exc)
+                                logger.warning("Ошибка удаления уведомления WhatsApp %s: %s", receipt_id, _redact_dispatcher_secrets(del_exc))
 
                             await asyncio.sleep(0.2)
                             continue
                     elif resp.status_code != 200:
-                        logger.warning("WhatsApp receiveNotification вернул HTTP %d: %s", resp.status_code, resp.text[:200])
+                        logger.warning("WhatsApp receiveNotification вернул HTTP %d: %s", resp.status_code, _redact_dispatcher_secrets(resp.text[:200]))
                         await asyncio.sleep(3.0)
 
                     await asyncio.sleep(2.0)
                 except asyncio.CancelledError:
                     break
                 except Exception as exc:
-                    logger.warning("Ошибка цикла WhatsApp Long-Polling: %s", exc)
+                    logger.warning("Ошибка цикла WhatsApp Long-Polling: %s", _redact_dispatcher_secrets(exc))
                     await asyncio.sleep(2)
     except asyncio.CancelledError:
         logger.info("WhatsApp Long-Polling остановлен.")
     except Exception as exc:
-        logger.error("Критический сбой WhatsApp Long-Polling: %s", exc)
+        logger.error("Критический сбой WhatsApp Long-Polling: %s", _redact_dispatcher_secrets(exc))
 
 
 async def _run_max_polling_bridge(token: str) -> None:
@@ -310,7 +324,9 @@ async def _run_max_polling_bridge(token: str) -> None:
                             if u_type == "bot_started":
                                 uid = str(upd.get("user", {}).get("user_id") or upd.get("chat_id") or "")
                                 if uid:
-                                    asyncio.create_task(process_inbound_core(InboundMessage(platform="max", platform_user_id=uid, chat_id=uid, text="/start")))
+                                    inb = _build_inbound_safe(platform="max", platform_user_id=uid, chat_id=uid, text="/start")
+                                    if inb:
+                                        spawn_background_task(process_inbound_core(inb))
                             elif u_type == "message_created":
                                 msg = upd.get("message", {})
                                 body, sender = msg.get("body", {}), msg.get("sender", {})
@@ -322,7 +338,9 @@ async def _run_max_polling_bridge(token: str) -> None:
                                     None,
                                 )
                                 if uid and (body.get("text") or voice_url):
-                                    asyncio.create_task(process_inbound_core(InboundMessage(platform="max", platform_user_id=uid, chat_id=chat_id, text=body.get("text"), voice_url=voice_url)))
+                                    inb = _build_inbound_safe(platform="max", platform_user_id=uid, chat_id=chat_id, text=body.get("text"), voice_url=voice_url)
+                                    if inb:
+                                        spawn_background_task(process_inbound_core(inb))
                             elif u_type == "message_callback":
                                 cb = upd.get("callback", {})
                                 uid = str(cb.get("user", {}).get("user_id") or cb.get("user_id") or "")
@@ -333,7 +351,9 @@ async def _run_max_polling_bridge(token: str) -> None:
                                     except Exception:
                                         pass
                                 if uid and (payload := cb.get("payload")):
-                                    asyncio.create_task(process_inbound_core(InboundMessage(platform="max", platform_user_id=uid, chat_id=chat_id, callback_data=str(payload))))
+                                    inb = _build_inbound_safe(platform="max", platform_user_id=uid, chat_id=chat_id, callback_data=str(payload))
+                                    if inb:
+                                        spawn_background_task(process_inbound_core(inb))
                     else:
                         logger.warning("MAX polling /updates вернул HTTP %d: %s", resp.status_code, resp.text[:200])
                         await asyncio.sleep(3.0)
@@ -426,6 +446,8 @@ async def lifespan(app: FastAPI):
         t.cancel()
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
+
+    await wait_pending_inbound_tasks(timeout=15.0)
 
     await redis_client.close()
     await engine.dispose()

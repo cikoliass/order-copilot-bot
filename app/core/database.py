@@ -190,7 +190,7 @@ async def get_pending_outbox_entries(limit: int = 50) -> list[OrderOutbox]:
                 OrderOutbox.retry_count < OrderOutbox.max_retries,
                 OrderOutbox.next_retry_at <= now,
             )
-            .order_by(OrderOutbox.id.asc())
+            .order_by(OrderOutbox.next_retry_at.asc(), OrderOutbox.id.asc())
             .limit(limit)
         )
         result = await session.execute(stmt)
@@ -215,7 +215,7 @@ async def claim_outbox_entries(limit: int = 20) -> list[OrderOutbox]:
                 OrderOutbox.retry_count < OrderOutbox.max_retries,
                 OrderOutbox.next_retry_at <= now,
             )
-            .order_by(OrderOutbox.id.asc())
+            .order_by(OrderOutbox.next_retry_at.asc(), OrderOutbox.id.asc())
             .limit(limit)
             .with_for_update(skip_locked=True)
         )
@@ -261,8 +261,9 @@ async def mark_outbox_failure(
     error_message: str,
     backoff_seconds: int = 60,
     updated_payload: Optional[dict[str, Any]] = None,
-) -> None:
-    """Пометка задачи Outbox как требующей повтора с увеличением задержки и сохранением прогресса."""
+) -> bool:
+    """Пометка задачи Outbox как требующей повтора с увеличением задержки и сохранением прогресса. Возвращает True, если попытки исчерпаны (FAILED)."""
+    is_exhausted = False
     async with async_session_factory() as session:
         entry = await session.get(OrderOutbox, entry_id)
         if entry:
@@ -272,12 +273,14 @@ async def mark_outbox_failure(
                 entry.payload_json = json.dumps(updated_payload, ensure_ascii=False)
             if entry.retry_count >= entry.max_retries:
                 entry.status = "FAILED"
+                is_exhausted = True
             else:
                 entry.status = "PENDING"
             next_ts = datetime.now(timezone.utc).timestamp() + (backoff_seconds * (2 ** min(entry.retry_count, 5)))
             entry.next_retry_at = datetime.fromtimestamp(next_ts, tz=timezone.utc)
             entry.updated_at = datetime.now(timezone.utc)
             await session.commit()
+    return is_exhausted
 
 
 async def get_user_order_history(session_id: str, limit: int = 50) -> list[list[dict[str, Any]]]:

@@ -18,6 +18,7 @@ class RawItem(BaseModel):
     quantity: float = Field(default=1.0, gt=0, le=50000.0, description="Количество (строго > 0 и <= 50000)")
     unit: str = Field(default="шт", max_length=32, description="Единица измерения (кг, коробка, мешок, шт)")
     note: Optional[str] = Field(default=None, max_length=500, description="Примечание/пожелание к позиции")
+    target_sku_id: Optional[str] = Field(default=None, max_length=128, description="Принудительный SKU при пересчете известной позиции")
 
 
 class ExtractedOrder(BaseModel):

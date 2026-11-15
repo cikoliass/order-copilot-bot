@@ -42,6 +42,16 @@ def normalize_unit(unit: str) -> str:
     return UNIT_ALIASES.get(cleaned, cleaned)
 
 
+_matcher_bg_tasks: set[asyncio.Task] = set()
+
+
+def _spawn_matcher_task(coro) -> asyncio.Task:
+    task = asyncio.create_task(coro)
+    _matcher_bg_tasks.add(task)
+    task.add_done_callback(_matcher_bg_tasks.discard)
+    return task
+
+
 class CatalogMatcher:
     """
     Потокобезопасный сопоставитель номенклатуры с автоматическим пересчетом тары.
@@ -79,7 +89,7 @@ class CatalogMatcher:
         s = str(sku_id).strip()
         self._stop_list.add(s)
         try:
-            asyncio.create_task(redis_client.add_stop_list_item(s))
+            _spawn_matcher_task(redis_client.add_stop_list_item(s))
         except RuntimeError:
             pass
 
@@ -89,8 +99,8 @@ class CatalogMatcher:
         self._stop_list.discard(s)
         self._stock_overrides[s] = quantity
         try:
-            asyncio.create_task(redis_client.remove_stop_list_item(s))
-            asyncio.create_task(redis_client.set_stock_override(s, quantity))
+            _spawn_matcher_task(redis_client.remove_stop_list_item(s))
+            _spawn_matcher_task(redis_client.set_stock_override(s, quantity))
         except RuntimeError:
             pass
 
@@ -233,9 +243,19 @@ class CatalogMatcher:
 
         query = raw_name.lower().strip()
 
+        best_sku: Optional[CatalogSKU] = None
+        best_score = 0.0
+
+        # 0. Если известен точный артикул (при редактировании количества, округлении или замене на аналог)
+        if raw_item.target_sku_id:
+            best_sku = next((s for s in self.catalog if s.sku_id == raw_item.target_sku_id), None)
+            if best_sku:
+                best_score = 100.0
+
         # 1. Точный поиск по индексу алиасов и названий O(1)
-        best_sku: Optional[CatalogSKU] = self._exact_alias_index.get(query)
-        best_score = 100.0 if best_sku else 0.0
+        if not best_sku:
+            best_sku = self._exact_alias_index.get(query)
+            best_score = 100.0 if best_sku else 0.0
 
         # 2. Нечеткий поиск через RapidFuzz при отсутствии точного совпадения
         if not best_sku:
@@ -280,15 +300,27 @@ class CatalogMatcher:
                 unit_matched = False
                 recalc_hint = f"некорректный коэффициент тары «{norm_raw_unit}»"
             else:
-                final_qty = max(0.001, round(raw_qty * factor, 3))
-                if norm_raw_unit != base_unit or factor != 1.0:
-                    recalc_hint = f"из {raw_qty:g} {norm_raw_unit} × {factor:g}"
+                calc_qty = round(raw_qty * factor, 3)
+                if calc_qty > 50000.0:
+                    final_qty = 50000.0
+                    unit_matched = False
+                    recalc_hint = f"превышен лимит 50 000 {base_unit} (запрошено {calc_qty:g})"
+                else:
+                    final_qty = max(0.001, calc_qty)
+                    if norm_raw_unit != base_unit or factor != 1.0:
+                        recalc_hint = f"из {raw_qty:g} {norm_raw_unit} × {factor:g}"
         elif (norm_raw_unit, base_unit) in PHYSICAL_CONVERSIONS:
             factor = PHYSICAL_CONVERSIONS[(norm_raw_unit, base_unit)]
-            final_qty = max(0.001, round(raw_qty * factor, 3))
-            recalc_hint = f"из {raw_qty:g} {norm_raw_unit} пересчитано в {final_qty:g} {base_unit}"
+            calc_qty = round(raw_qty * factor, 3)
+            if calc_qty > 50000.0:
+                final_qty = 50000.0
+                unit_matched = False
+                recalc_hint = f"превышен лимит 50 000 {base_unit} (запрошено {calc_qty:g})"
+            else:
+                final_qty = max(0.001, calc_qty)
+                recalc_hint = f"из {raw_qty:g} {norm_raw_unit} пересчитано в {final_qty:g} {base_unit}"
         elif norm_raw_unit == base_unit:
-            final_qty = raw_qty
+            final_qty = min(50000.0, raw_qty)
         else:
             # Тара не найдена в коэффициентах товара и не конвертируется стандартно
             unit_matched = False
@@ -296,7 +328,7 @@ class CatalogMatcher:
 
         total_sum = round(final_qty * best_sku.price, 2)
 
-        # 4. Проверка кратности упаковки
+        # 4. Проверка кратности упаковки с защитой от выхода за предел 50000.0
         pack_multiple = best_sku.pack_multiple
         suggested_pack_quantity: Optional[float] = None
         pack_warning: Optional[str] = None
@@ -307,11 +339,14 @@ class CatalogMatcher:
                 is_multiple = math.isclose(ratio, round(ratio), rel_tol=1e-5, abs_tol=1e-5)
                 if not is_multiple:
                     suggested_qty = float(math.ceil(round(ratio, 6)) * pack_multiple)
-                    suggested_pack_quantity = suggested_qty
-                    pack_warning = (
-                        f"Отгрузка кратно {pack_multiple:g} {base_unit} (у вас {final_qty:g} {base_unit}). "
-                        f"Округлить до {suggested_qty:g} {base_unit}?"
-                    )
+                    if suggested_qty > 50000.0:
+                        suggested_qty = float(math.floor(50000.0 / pack_multiple) * pack_multiple)
+                    if 0 < suggested_qty <= 50000.0:
+                        suggested_pack_quantity = suggested_qty
+                        pack_warning = (
+                            f"Отгрузка кратно {pack_multiple:g} {base_unit} (у вас {final_qty:g} {base_unit}). "
+                            f"Округлить до {suggested_qty:g} {base_unit}?"
+                        )
 
         # 5. Проверка остатка на складе 1С и автоподбор аналогов
         is_out_of_stock = False

@@ -11,6 +11,22 @@ from app.services.schemas import OutboundMessage
 logger = logging.getLogger(__name__)
 
 
+def _redact_dispatcher_secrets(err: Any) -> str:
+    """Маскирует токены мессенджеров (Green-API, Telegram, VK, Viber, MAX) в тексте ошибок."""
+    msg = str(err)
+    for secret in (
+        settings.GREEN_API_TOKEN,
+        settings.TELEGRAM_BOT_TOKEN,
+        settings.VK_GROUP_TOKEN,
+        settings.VIBER_AUTH_TOKEN,
+        settings.MAX_BOT_TOKEN,
+    ):
+        if secret and len(secret) >= 6:
+            msg = msg.replace(secret, "***REDACTED***")
+    msg = re.sub(r"/(sendMessage|sendInteractiveButtonsReply|receiveNotification|deleteNotification)/[^/\s?]+", r"/\1/***REDACTED***", msg)
+    return msg
+
+
 def html_to_plain_text(html_text: str) -> str:
     """Удаляет HTML-теги для мессенджеров, не поддерживающих HTML (VK, Viber, WhatsApp)."""
     t = re.sub(r"<(?:b|strong)>(.*?)</(?:b|strong)>", r"*\1*", html_text, flags=re.DOTALL)
@@ -88,7 +104,7 @@ class OmnichannelDispatcher:
         try:
             return await handler(msg)
         except Exception as exc:
-            logger.exception("Ошибка отправки сообщения в %s: %s", platform, exc)
+            logger.error("Ошибка отправки сообщения в %s: %s", platform, _redact_dispatcher_secrets(exc))
             return False
 
     async def _send_telegram(self, msg: OutboundMessage) -> bool:
@@ -200,13 +216,13 @@ class OmnichannelDispatcher:
                     btn_resp = await client.post(f"{host}/waInstance{inst_id}/sendInteractiveButtonsReply/{token}", json=btn_payload)
                     if btn_resp.status_code == 200:
                         return True
-                    logger.warning("Green-API sendInteractiveButtonsReply вернул %d: %s", btn_resp.status_code, btn_resp.text)
+                    logger.warning("Green-API sendInteractiveButtonsReply вернул %d: %s", btn_resp.status_code, _redact_dispatcher_secrets(btn_resp.text))
                 except Exception as exc:
-                    logger.warning("Ошибка вызова sendInteractiveButtonsReply: %s", exc)
+                    logger.warning("Ошибка вызова sendInteractiveButtonsReply: %s", _redact_dispatcher_secrets(exc))
 
             resp = await client.post(f"{host}/waInstance{inst_id}/sendMessage/{token}", json={"chatId": chat_id, "message": plain_text})
             if resp.status_code != 200:
-                logger.error("Ошибка Green-API HTTP %d: %s", resp.status_code, resp.text)
+                logger.error("Ошибка Green-API HTTP %d: %s", resp.status_code, _redact_dispatcher_secrets(resp.text))
                 return False
             return True
 

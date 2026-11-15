@@ -337,7 +337,7 @@ async def run_outbox_worker() -> None:
             await asyncio.sleep(settings.OUTBOX_POLL_INTERVAL_SEC)
             # Защита от одновременной обработки несколькими инстансами через Redis Distributed Lock
             lock_token = str(uuid.uuid4())
-            acquired = await redis_client.acquire_lock("outbox_worker_leader", timeout=max(10, settings.OUTBOX_POLL_INTERVAL_SEC - 5), lock_token=lock_token)
+            acquired = await redis_client.acquire_lock("outbox_worker_leader", timeout=300, lock_token=lock_token)
             if not acquired:
                 continue
 
@@ -391,12 +391,34 @@ async def run_outbox_worker() -> None:
                                     logger.warning("Не удалось отправить клиенту уведомление об Outbox: %s", notify_err)
                         else:
                             # Важно: сохраняем обновленный payload с completed_docs, чтобы не дублировать 1С при следующей попытке!
-                            await mark_outbox_failure(entry.id, "; ".join(errors), updated_payload=payload)
+                            exhausted = await mark_outbox_failure(entry.id, "; ".join(errors), updated_payload=payload)
+                            if exhausted:
+                                order_id = payload.get("order_id") or entry.order_id
+                                if order_id:
+                                    try:
+                                        await update_order_doc_number(
+                                            order_id,
+                                            f"OUTBOX-FAILED-{entry.id}",
+                                            "Ошибка выгрузки в 1С/Битрикс24 (требуется ручная обработка)",
+                                        )
+                                    except Exception as upd_err:
+                                        logger.warning("Не удалось обновить статус FAILED для OrderRecord #%s: %s", order_id, upd_err)
                     except Exception as entry_err:
                         safe_entry_err = _sanitize_error_msg(entry_err)
                         logger.error("Сбой обработки Outbox entry #%d: %s", entry.id, safe_entry_err)
                         try:
-                            await mark_outbox_failure(entry.id, f"Ошибка обработки записи: {safe_entry_err}")
+                            exhausted = await mark_outbox_failure(entry.id, f"Ошибка обработки записи: {safe_entry_err}")
+                            if exhausted:
+                                order_id = payload.get("order_id") if "payload" in locals() and isinstance(payload, dict) else entry.order_id
+                                if order_id:
+                                    try:
+                                        await update_order_doc_number(
+                                            order_id,
+                                            f"OUTBOX-FAILED-{entry.id}",
+                                            "Ошибка выгрузки в 1С/Битрикс24 (требуется ручная обработка)",
+                                        )
+                                    except Exception as upd_err:
+                                        logger.warning("Не удалось обновить статус FAILED для OrderRecord #%s: %s", order_id, upd_err)
                         except Exception as fatal_err:
                             logger.critical("Не удалось зафиксировать сбой Outbox #%d: %s", entry.id, _sanitize_error_msg(fatal_err))
             finally:

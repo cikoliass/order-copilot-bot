@@ -47,15 +47,13 @@ HORECA_SYNONYMS = {
 }
 
 
-def _parse_description_meta(name: str, desc_html: str) -> tuple[list[str], dict[str, float]]:
+def _parse_description_meta(name: str, desc_html: str, base_unit: str = "шт") -> tuple[list[str], dict[str, float]]:
     """Извлекает синонимы и реальные коэффициенты фасовки из описания товара."""
     text = re.sub(r"<[^>]+>", "\n", desc_html or "")
     aliases: list[str] = []
-    # Базовые коэффициенты только для стандартных единиц измерения 1:1
-    conversions: dict[str, float] = {
-        "шт": 1.0, "кг": 1.0, "л": 1.0, "уп": 1.0,
-        "пач": 1.0, "бут": 1.0,
-    }
+    # Коэффициент 1:1 устанавливается ТОЛЬКО для собственной базовой единицы товара
+    norm_base = UNIT_MAP.get(base_unit.lower().strip(), base_unit.lower().strip())
+    conversions: dict[str, float] = {norm_base: 1.0}
 
     for line in text.splitlines():
         line_clean = line.strip()
@@ -151,8 +149,6 @@ async def sync_catalog_from_bitrix() -> list[dict[str, Any]]:
             price = 0.0
         sku_code = f"B24-{b24_id}"
 
-        aliases, conversions = _parse_description_meta(name, p.get("DESCRIPTION", ""))
-
         measure_raw = str(p.get("MEASURE") or "").strip()
         base_unit = BITRIX_MEASURE_MAP.get(measure_raw)
         if not base_unit:
@@ -163,6 +159,8 @@ async def sync_catalog_from_bitrix() -> list[dict[str, Any]]:
                 base_unit = "л"
             else:
                 base_unit = "шт"
+
+        aliases, conversions = _parse_description_meta(name, p.get("DESCRIPTION", ""), base_unit=base_unit)
 
         catalog_items.append({
             "sku_id": sku_code,
