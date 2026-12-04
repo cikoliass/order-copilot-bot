@@ -7,7 +7,8 @@ from app.services.matcher import catalog_matcher
 from app.services.schemas import CatalogSKU, InboundMessage, MatchStatus
 
 @pytest.mark.asyncio
-async def test_pack_multiples_and_analogs():
+async def test_pack_multiples_and_analogs(monkeypatch):
+    monkeypatch.setattr(settings, "REQUIRE_CLIENT_AUTH", False)
     user_id = "chef_pro_99"
 
     # 1. Добавляем в каталог 2 тестовых товара для проверки аналогов и кратности

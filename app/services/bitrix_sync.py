@@ -44,8 +44,9 @@ BITRIX_MEASURE_MAP: dict[str, str] = {
 }
 
 HORECA_SYNONYMS: dict[str, list[str]] = {
-    "томаты": ["помидоры", "помидор", "томат"],
-    "помидоры": ["томаты", "помидор", "томат"],
+    "томаты": ["помидоры", "помидор", "томат", "томатов", "помидоров"],
+    "помидоры": ["томаты", "помидор", "томат", "томатов", "помидоров"],
+    "огурцы": ["огурец", "огурцов", "огурчики"],
     "баклажаны": ["синенькие", "баклажан"],
     "картофель": ["картошка", "картоха"],
     "картошка": ["картофель"],
@@ -87,9 +88,11 @@ def _parse_description_meta(name: str, desc_html: str, base_unit: str = "шт") 
     if name_lower not in aliases:
         aliases.append(name_lower)
 
-    # Обогащаем только полными кулинарными синонимами из словаря, не добавляя первое слово названия
+    # Обогащаем только полными кулинарными синонимами из словаря, не вешая общие овощные синонимы на соусы/консервацию
+    _PROCESSED_MARKERS = ("вялен", "маринован", "резан", "собственном соку", "соус", "кетчуп", "сок", "паста")
+    is_processed = any(m in name_lower for m in _PROCESSED_MARKERS)
     for term, syns in HORECA_SYNONYMS.items():
-        if term in name_lower:
+        if term in name_lower and not (is_processed and term in ("томаты", "помидоры", "огурцы")):
             for syn in syns:
                 if syn not in aliases:
                     aliases.append(syn)
@@ -241,38 +244,43 @@ def _build_bitrix_catalog_items(products_b24: list[dict[str, Any]]) -> list[dict
 
 async def sync_catalog_from_bitrix() -> list[dict[str, Any]]:
     """
-    Скачивает активные товары из CRM Битрикс24 (crm.product.list),
-    объединяет с эталонной номенклатурой 1С (base.csv),
-    нормализует номенклатуру и возвращает полный список в RAM.
+    Загружает номенклатуру исключительно из 1С (OData) и/или Битрикс24 без локальной базы base.csv.
     """
     if settings.APP_ENV == "test":
         return []
 
-    csv_items = load_base_csv()
-    bitrix_url = settings.BITRIX_WEBHOOK_URL
-    if not bitrix_url or "bitrix24" not in bitrix_url:
-        logger.warning("BITRIX_WEBHOOK_URL не настроен в .env! Использован локальный каталог base.csv.")
-        return csv_items
+    from app.services.client_1c_odata import fetch_1c_catalog_odata, normalize_grams_to_kg
 
-    products_b24 = await _fetch_bitrix_products(bitrix_url)
-    if not products_b24:
-        logger.warning("В CRM Битрикс24 не найдено активных товаров, используется base.csv.")
-        return csv_items
+    items_1c: list[dict[str, Any]] = []
+    if (settings.ONEC_ODATA_URL or "").strip():
+        try:
+            items_1c = await fetch_1c_catalog_odata()
+        except Exception as exc:
+            logger.warning("Не удалось загрузить номенклатуру из 1С OData: %s", sanitize_error_msg(exc))
 
-    if csv_items:
-        b24_name_map = {
-            (p.get("NAME") or "Товар").strip().lower(): p
-            for p in products_b24
-        }
-        for it in csv_items:
-            product = b24_name_map.get(it["name"].lower().strip())
-            if product:
-                b24_id = product.get("ID")
-                if str(b24_id).isdigit():
-                    it["bitrix_product_id"] = int(b24_id)
-                    it["sku_id"] = f"B24-{b24_id}"
-                    it["sku"] = f"B24-{b24_id}"
-        logger.info("Объединен каталог 1С (%d позиций) с привязками к Битрикс24", len(csv_items))
-        return csv_items
+    bitrix_url = (settings.BITRIX_WEBHOOK_URL or "").strip()
+    products_b24 = await _fetch_bitrix_products(bitrix_url) if (bitrix_url and "bitrix24" in bitrix_url) else []
 
-    return _build_bitrix_catalog_items(products_b24)
+    if items_1c:
+        if products_b24:
+            b24_map = {(p.get("NAME") or "").strip().lower(): p for p in products_b24}
+            for it in items_1c:
+                if prod := b24_map.get(it["name"].lower().strip()):
+                    b24_id = prod.get("ID")
+                    if str(b24_id).isdigit():
+                        it["bitrix_product_id"] = int(b24_id)
+        return items_1c
+
+    if products_b24:
+        b24_items = _build_bitrix_catalog_items(products_b24)
+        for it in b24_items:
+            u, p, rates = normalize_grams_to_kg(it["name"], it["price"], it["base_unit"], it.get("conversion_rates"))
+            it["base_unit"] = u
+            it["price"] = p
+            it["conversion_rates"] = rates
+            it["unit_conversions"] = rates
+        logger.info("Загружено %d товаров из Битрикс24 (граммовки переведены в кг)", len(b24_items))
+        return b24_items
+
+    logger.warning("Ни 1С OData, ни Битрикс24 не вернули номенклатуру.")
+    return []

@@ -9,7 +9,6 @@ from app.api.gateway import (
     format_copilot_card,
 )
 from app.main import app as main_app
-from mock_server.main import SAVED_ORDERS, view_orders_journal
 from app.services.bitrix_sync import _parse_description_meta
 from app.services.matcher import CatalogMatcher
 from app.services.schemas import CatalogSKU, InboundMessage, MatchStatus, MatchedItem, RawItem
@@ -169,36 +168,27 @@ def test_escape_like_wildcards():
 
 @pytest.mark.asyncio
 async def test_mock_server_xss_protection():
-    # Проверка защиты от Stored XSS в HTML-дашборде 1С
-    malicious_order = {
-        "doc_num": "<script>alert('doc')</script>",
-        "client_id": "<img src=x onerror=alert('xss')>",
-        "delivery_date": "<b onmouseover=alert(1)>срок</b>",
-        "total_amount": 100.0,
-        "state": "<script>evil()</script>",
-        "created_at": "01.01.2026",
-        "items": [
-            {
-                "sku_id": "<script>xss()</script>",
-                "name": "<svg onload=alert(1)>",
-                "qty": 1.0,
-                "unit": "<script>",
-                "price": 100.0,
-            }
-        ],
-    }
-    SAVED_ORDERS.insert(0, malicious_order)
-    response = await view_orders_journal()
-    html_text = response.body.decode("utf-8")
+    # Проверка защиты от XSS в HTML-форматтере карточек заказа
+    malicious_item = MatchedItem(
+        raw_name="<svg onload=alert(1)>",
+        raw_quantity=1.0,
+        raw_unit="<script>",
+        sku_id="<script>xss()</script>",
+        catalog_name="<img src=x onerror=alert('xss')>",
+        final_quantity=1.0,
+        base_unit="кг",
+        price=100.0,
+        total_sum=100.0,
+        status=MatchStatus.RECOGNIZED,
+        confidence=0.99,
+        note="<script>evil()</script>",
+    )
+    html_text = format_copilot_card([malicious_item], delivery_date="<b onmouseover=alert(1)>срок</b>", platform="telegram")
 
-    # Убеждаемся, что сырые теги скриптов и вредоносных обработчиков отсутствуют в HTML
-    assert "<script>alert('doc')</script>" not in html_text
-    assert "<img src=x onerror=alert('xss')>" not in html_text
     assert "<script>evil()</script>" not in html_text
-    assert "<svg onload=alert(1)>" not in html_text
-
-    # Убеждаемся, что спецсимволы корректно экранированы
-    assert "&lt;script&gt;alert(&#x27;doc&#x27;)&lt;/script&gt;" in html_text or "&lt;script&gt;" in html_text
+    assert "<img src=x onerror=alert('xss')>" not in html_text
+    assert "<b onmouseover=alert(1)>" not in html_text
+    assert "&lt;script&gt;evil()&lt;/script&gt;" in html_text
     assert "&lt;img src=x" in html_text
 
 

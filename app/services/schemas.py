@@ -206,7 +206,10 @@ class MatchedItem(BaseModel):
 class OutboundButton(BaseModel):
     """Универсальная inline-кнопка для отправки в любой мессенджер."""
     text: str
-    payload: str
+    payload: str = ""
+    web_app_url: Optional[str] = None
+    style: Optional[str] = None
+    icon_custom_emoji_id: Optional[str] = None
 
 
 class OutboundMessage(BaseModel):

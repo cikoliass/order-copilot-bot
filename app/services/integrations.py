@@ -66,35 +66,41 @@ class IntegrationsService:
         delivery_date: Optional[str],
         idempotency_key: Optional[str] = None,
     ) -> str:
-        """Отправка заказа в 1С: OData REST API -> Playwright веб-клиент -> HTTP REST/Mock."""
+        """Отправка заказа в боевую 1С: OData REST API -> веб-клиент 1С -> HTTP-сервис 1С."""
         clean_cp = str(client_id or "").strip()
-        is_session_fallback = any(
-            clean_cp.startswith(pfx) for pfx in ("telegram:", "vk:", "max:", "whatsapp:", "unknown:")
-        )
-        resolved_client_name = clean_cp if (clean_cp and not is_session_fallback) else "Ассоль"
-
-        try:
+        odata_url = (settings.ONEC_ODATA_URL or "").strip()
+        if odata_url:
             from app.services.client_1c_odata import create_1c_order_odata
 
-            return await create_1c_order_odata(
-                items=items,
-                client_name=resolved_client_name,
-                delivery_date=delivery_date,
-            )
-        except Exception as odata_err:
-            logger.warning("1С OData вернул ошибку, переключаюсь на веб-клиент: %s", _sanitize_error_msg(odata_err))
+            try:
+                return await create_1c_order_odata(
+                    items=items,
+                    client_name=clean_cp,
+                    delivery_date=delivery_date,
+                    counterparty_guid=clean_cp,
+                    idempotency_key=idempotency_key,
+                )
+            except Exception as odata_err:
+                if not (getattr(settings, "USE_1C_WEB", False) and (settings.ONEC_WEB_URL or "").strip()) and not (settings.ONEC_URL or "").strip():
+                    raise
+                logger.warning("1С OData вернул ошибку, переключаюсь на резервный канал 1С: %s", _sanitize_error_msg(odata_err))
 
-        if getattr(settings, "USE_1C_WEB", False):
+        web_url = (settings.ONEC_WEB_URL or "").strip()
+        if getattr(settings, "USE_1C_WEB", False) and web_url:
             from app.services.client_1c_web import create_1c_order_web
 
             return await create_1c_order_web(
                 items=items,
-                client_name=resolved_client_name,
+                client_name=clean_cp,
                 warehouse_name="Склад бытовой техники",
                 comment=f"Заказ Co-Pilot: клиент {client_id}, доставка {delivery_date or 'По регламенту'}",
                 delivery_date=delivery_date,
                 timeout_sec=settings.ONEC_TIMEOUT_SEC,
             )
+
+        target_url = (settings.ONEC_URL or "").strip()
+        if not target_url or "mock-1c" in target_url.lower():
+            raise RuntimeError("Боевой транспорт 1С не настроен (ONEC_ODATA_URL / ONEC_WEB_URL / ONEC_URL)")
 
         payload = {
             "client_id": client_id,
@@ -102,7 +108,6 @@ class IntegrationsService:
             "items": items,
             "idempotency_key": idempotency_key,
         }
-        target_url = settings.MOCK_1C_URL if settings.USE_MOCK_1C else settings.ONEC_URL
         auth = (settings.ONEC_USER, settings.ONEC_PASSWORD) if settings.ONEC_USER and settings.ONEC_PASSWORD else None
         headers = {"X-Idempotency-Key": idempotency_key} if idempotency_key else {}
 
@@ -207,11 +212,13 @@ class IntegrationsService:
         total_amount: float,
         completed_docs: Optional[list[str]] = None,
         idempotency_key: Optional[str] = None,
+        destination_filter: str = "ALL",
     ) -> tuple[list[str], list[str]]:
         docs = list(completed_docs or [])
         errors: list[str] = []
+        dest_upper = (destination_filter or "ALL").upper().strip()
 
-        if not any(not str(d).startswith(B24_DOC_PREFIX) for d in docs):
+        if dest_upper in ("ALL", "1C") and not any(not str(d).startswith(B24_DOC_PREFIX) for d in docs):
             try:
                 doc_1c = await self._send_to_1c(client_id, items, delivery_date, idempotency_key=idempotency_key)
                 docs.append(doc_1c)
@@ -224,7 +231,7 @@ class IntegrationsService:
             str(d).startswith(B24_DOC_PREFIX) and not str(d).startswith(B24_PENDING_PREFIX)
             for d in docs
         )
-        if not has_completed_b24:
+        if dest_upper in ("ALL", "BITRIX24") and not has_completed_b24:
             pending_deal_id: Optional[int] = None
             for d in list(docs):
                 if str(d).startswith(B24_PENDING_PREFIX):
@@ -262,8 +269,9 @@ class IntegrationsService:
         platform: str = "telegram",
         chat_id: str = "",
         counterparty_1c_id: Optional[str] = None,
+        precreated_outbox: Optional[list[Any]] = None,
     ) -> IntegrationResult:
-        """Единая точка выгрузки подтвержденного заказа с Outbox-фоллбэком."""
+        """Единая точка выгрузки подтвержденного заказа с атомарным Outbox-фоллбэком."""
         resolved_date = resolve_delivery_date(delivery_date)
         clean_date = (resolved_date or "Как можно скорее")[:100]
         clean_client_id = _WHITESPACE_CTRL_RE.sub(" ", str(session_id))[:128].strip()
@@ -278,7 +286,10 @@ class IntegrationsService:
             for it in valid_items
         ]
         total_amount = sum(it.total_sum for it in valid_items)
-        client_id = str(counterparty_1c_id).strip() if counterparty_1c_id else clean_client_id
+        raw_cp_id = str(counterparty_1c_id).strip() if counterparty_1c_id else ""
+        if not raw_cp_id and not settings.REQUIRE_CLIENT_AUTH:
+            raw_cp_id = (settings.DEFAULT_1C_COUNTERPARTY_GUID or "").strip()
+        client_id = raw_cp_id or clean_client_id
 
         unique_token = f"order-{order_id}" if order_id is not None else f"sess-{clean_client_id}"
         items_fingerprint = f"{unique_token}:{clean_client_id}:{clean_date}:{[(i['sku_id'], i['qty']) for i in items_1c]}"
@@ -287,6 +298,58 @@ class IntegrationsService:
         doc_numbers, errors = await self._dispatch_destinations(
             client_id, items_1c, clean_date, total_amount, idempotency_key=idempotency_key
         )
+
+        if precreated_outbox:
+            err_1c = next((e for e in errors if e.startswith("1C:")), None)
+            err_b24 = next((e for e in errors if e.startswith("Битрикс24:")), None)
+            base_payload = {
+                "session_id": session_id,
+                "client_id": client_id,
+                "items": items_1c,
+                "delivery_date": resolved_date,
+                "total_amount": total_amount,
+                "raw_text": raw_text,
+                "completed_docs": doc_numbers,
+                "idempotency_key": idempotency_key,
+                "order_id": order_id,
+                "platform": platform,
+                "chat_id": chat_id,
+            }
+            first_failed_id: Optional[int] = None
+            for ob in precreated_outbox:
+                ob_dest = (getattr(ob, "destination", "") or "").upper()
+                ob_err = err_1c if ob_dest == "1C" else (err_b24 if ob_dest == "BITRIX24" else ("; ".join(errors) if errors else None))
+                if ob_err:
+                    first_failed_id = first_failed_id or ob.id
+                    await mark_outbox_failure(
+                        ob.id,
+                        ob_err,
+                        backoff_seconds=1,
+                        updated_payload=base_payload,
+                        lease_token=getattr(ob, "lease_token", None),
+                    )
+                else:
+                    await mark_outbox_success(ob.id, lease_token=getattr(ob, "lease_token", None))
+
+            if doc_numbers and not errors:
+                has_b24 = any(str(d).startswith(B24_DOC_PREFIX) for d in doc_numbers)
+                state_text = "Заказ успешно создан (1С + Битрикс24)" if has_b24 else "Заказ успешно создан (1С)"
+                return IntegrationResult(
+                    status="success",
+                    document_number=" / ".join(doc_numbers),
+                    state=state_text,
+                )
+
+            err_summary = "; ".join(errors) if errors else "Неизвестный сбой интеграции"
+            display_num = doc_numbers[0] if doc_numbers else f"OUTBOX-{first_failed_id or order_id or 0}"
+            return IntegrationResult(
+                status="accepted",
+                document_number=display_num,
+                state="Сохранено в очереди Outbox",
+                is_outbox=True,
+                details=err_summary,
+            )
+
         if doc_numbers and not errors:
             has_b24 = any(str(d).startswith(B24_DOC_PREFIX) for d in doc_numbers)
             state_text = "Заказ успешно создан (1С + Битрикс24)" if has_b24 else "Заказ успешно создан (1С)"
@@ -355,8 +418,11 @@ async def _handle_outbox_delivered(
     docs: list[str],
     total_amount: float,
     delivery_date: Optional[str],
+    lease_token: Optional[str] = None,
 ) -> None:
-    await mark_outbox_success(entry_id)
+    if not await mark_outbox_success(entry_id, lease_token=lease_token):
+        logger.warning("Outbox entry %d: аренда истекла или перехвачена другим воркером", entry_id)
+        return
     final_doc_num = " / ".join(docs)
     logger.info("Outbox entry %d успешно отправлен: %s", entry_id, final_doc_num)
 
@@ -383,6 +449,7 @@ async def _handle_outbox_delivered(
 
 async def _process_outbox_entry(entry: Any) -> None:
     payload: Optional[dict[str, Any]] = None
+    lease_token = getattr(entry, "lease_token", None)
     try:
         payload = json.loads(entry.payload_json)
         client_id = payload.get("client_id", entry.session_id)
@@ -392,25 +459,43 @@ async def _process_outbox_entry(entry: Any) -> None:
         completed_docs = payload.get("completed_docs", [])
         idempotency_key = payload.get("idempotency_key")
         order_id = payload.get("order_id") or entry.order_id
+        destination_filter = getattr(entry, "destination", "ALL") or "ALL"
 
         docs, errors = await integrations_service._dispatch_destinations(
-            client_id, items, delivery_date, total_amount, completed_docs, idempotency_key=idempotency_key
+            client_id,
+            items,
+            delivery_date,
+            total_amount,
+            completed_docs,
+            idempotency_key=idempotency_key,
+            destination_filter=destination_filter,
         )
         payload["completed_docs"] = docs
 
         if not errors:
             await _handle_outbox_delivered(
-                entry.id, entry.session_id, payload, order_id, docs, total_amount, delivery_date
+                entry.id,
+                entry.session_id,
+                payload,
+                order_id,
+                docs,
+                total_amount,
+                delivery_date,
+                lease_token=lease_token,
             )
         else:
-            exhausted = await mark_outbox_failure(entry.id, "; ".join(errors), updated_payload=payload)
+            exhausted = await mark_outbox_failure(
+                entry.id, "; ".join(errors), updated_payload=payload, lease_token=lease_token
+            )
             if exhausted:
                 await _mark_order_outbox_failed(entry.id, order_id)
     except Exception as entry_err:
         safe_entry_err = _sanitize_error_msg(entry_err)
         logger.error("Сбой обработки Outbox entry #%d: %s", entry.id, safe_entry_err)
         try:
-            exhausted = await mark_outbox_failure(entry.id, f"Ошибка обработки записи: {safe_entry_err}")
+            exhausted = await mark_outbox_failure(
+                entry.id, f"Ошибка обработки записи: {safe_entry_err}", lease_token=lease_token
+            )
             if exhausted:
                 order_id = payload.get("order_id") if isinstance(payload, dict) else entry.order_id
                 await _mark_order_outbox_failed(entry.id, order_id)
@@ -445,7 +530,10 @@ async def run_outbox_worker() -> None:
                 logger.info("Outbox воркер обрабатывает %d зависших заказов...", len(entries))
                 per_entry_lease = max(300, int(settings.ONEC_TIMEOUT_SEC + settings.BITRIX_TIMEOUT_SEC + 60))
                 for entry in entries:
-                    await renew_outbox_lease(entry.id, lease_seconds=per_entry_lease)
+                    if not await renew_outbox_lease(
+                        entry.id, lease_seconds=per_entry_lease, lease_token=getattr(entry, "lease_token", None)
+                    ):
+                        continue
                     await _process_outbox_entry(entry)
             finally:
                 await redis_client.release_lock("outbox_worker_leader", lock_token=lock_token)

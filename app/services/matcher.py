@@ -72,6 +72,20 @@ def _spawn_matcher_task(coro: Any) -> asyncio.Task[Any]:
     return task
 
 
+def _token_matches_morph(q_tok: str, c_tokens: frozenset[str]) -> float:
+    """Возвращает вес совпадения токена запроса (1.0 для точного, 0.92 для русской словоформы)."""
+    if q_tok in c_tokens:
+        return 1.0
+    if len(q_tok) < 5:
+        return 0.0
+    q_pref = q_tok[:4]
+    for c_tok in c_tokens:
+        if len(c_tok) >= 5 and c_tok.startswith(q_pref) and abs(len(q_tok) - len(c_tok)) <= 3:
+            if fuzz.ratio(q_tok, c_tok) >= 65.0:
+                return 0.92
+    return 0.0
+
+
 def _calc_fuzzy_score_tokens(
     query_lower: str,
     q_tokens: frozenset[str],
@@ -84,10 +98,10 @@ def _calc_fuzzy_score_tokens(
     score_sort = float(fuzz.token_sort_ratio(query_lower, cand_lower))
     score_set = float(fuzz.token_set_ratio(query_lower, cand_lower))
 
-    overlap_count = len(q_tokens & c_tokens)
-    q_coverage = overlap_count / len(q_tokens)
-    effective_set_score = score_set * q_coverage if q_coverage < 1.0 else score_set * 0.95
-    return max(score_sort, effective_set_score)
+    matched_weight = sum(_token_matches_morph(qt, c_tokens) for qt in q_tokens)
+    q_coverage = min(1.0, matched_weight / len(q_tokens))
+    effective_set_score = score_set * q_coverage if q_coverage < 1.0 else max(score_set * 0.95, 93.0 * (matched_weight / len(q_tokens)))
+    return min(99.0, max(score_sort, effective_set_score))
 
 
 class CatalogMatcher:
@@ -201,7 +215,7 @@ class CatalogMatcher:
 
     async def sync_state_from_redis_if_stale(self) -> None:
         """Легкая периодическая синхронизация стоп-листа и остатков из Redis для мультиворкерного режима."""
-        if getattr(redis_client, "_redis", None) is None:
+        if getattr(redis_client, "_use_fallback", False) or getattr(redis_client, "_redis", None) is None:
             return
         now = time.time()
         if (now - self._last_redis_state_sync) <= self.STOCK_SYNC_TTL_SECONDS or self._redis_sync_in_flight:
@@ -222,6 +236,7 @@ class CatalogMatcher:
         """Помещает товар в оперативный стоп-лист (остаток = 0)."""
         clean_id = str(sku_id).strip()
         self._stop_list.add(clean_id)
+        self._last_redis_state_sync = time.time()
         try:
             _spawn_matcher_task(redis_client.add_stop_list_item(clean_id))
         except RuntimeError:
@@ -232,6 +247,7 @@ class CatalogMatcher:
         clean_id = str(sku_id).strip()
         self._stop_list.discard(clean_id)
         self._stock_overrides[clean_id] = quantity
+        self._last_redis_state_sync = time.time()
         try:
             _spawn_matcher_task(redis_client.remove_stop_list_item(clean_id))
             _spawn_matcher_task(redis_client.set_stock_override(clean_id, quantity))
@@ -241,7 +257,8 @@ class CatalogMatcher:
     def get_stock(self, sku: CatalogSKU) -> float:
         """Возвращает текущий остаток товара с учетом оперативного стоп-листа 1С."""
         if (
-            getattr(redis_client, "_redis", None) is not None
+            not getattr(redis_client, "_use_fallback", False)
+            and getattr(redis_client, "_redis", None) is not None
             and not self._redis_sync_in_flight
             and (time.time() - self._last_redis_state_sync) > self.STOCK_SYNC_TTL_SECONDS
         ):
@@ -349,16 +366,27 @@ class CatalogMatcher:
             return exact, 100.0
 
         q_tokens = frozenset(_WORD_RE.findall(query))
+        _proc_words = ("вялен", "маринован", "солен", "резан", "соус", "кетчуп", "сок", "паст")
+        query_wants_processed = any(p in query for p in _proc_words)
         best_sku: Optional[CatalogSKU] = None
         best_score = 0.0
 
         for entry, cand_tuples in self._fuzzy_entries:
+            entry_lower = entry.name.lower()
+            fresh_bonus = 0.0
+            if not query_wants_processed:
+                if "свеж" in entry_lower:
+                    fresh_bonus = 1.5
+                elif any(p in entry_lower for p in _proc_words):
+                    fresh_bonus = -3.0
+
             for cand_lower, c_tokens in cand_tuples:
-                score = _calc_fuzzy_score_tokens(query, q_tokens, cand_lower, c_tokens)
+                base_score = _calc_fuzzy_score_tokens(query, q_tokens, cand_lower, c_tokens)
+                score = min(99.5, base_score + fresh_bonus) if base_score >= 70.0 else base_score
                 if score > best_score:
                     best_score = score
                     best_sku = entry
-                    if best_score >= FUZZY_EARLY_STOP_SCORE:
+                    if best_score >= FUZZY_EARLY_STOP_SCORE and fresh_bonus >= 0.0:
                         return best_sku, best_score
 
         return best_sku, best_score
@@ -523,20 +551,14 @@ class CatalogMatcher:
             lock = self._sync_locks.setdefault(loop, asyncio.Lock())
             async with lock:
                 if not self.catalog:
-                    from app.services.bitrix_sync import load_base_csv, sync_catalog_from_bitrix
+                    from app.services.bitrix_sync import sync_catalog_from_bitrix
 
                     try:
-                        synced = await sync_catalog_from_bitrix() or load_base_csv()
+                        synced = await sync_catalog_from_bitrix()
                         if synced:
                             self.reload(synced)
                     except Exception as exc:
-                        logger.error("Ошибка автозагрузки товаров из Битрикс24 / base.csv: %s", sanitize_error_msg(exc))
-                        try:
-                            csv_items = load_base_csv()
-                            if csv_items:
-                                self.reload(csv_items)
-                        except OSError as csv_exc:
-                            logger.warning("Резервная загрузка base.csv не удалась: %s", sanitize_error_msg(csv_exc))
+                        logger.error("Ошибка автозагрузки товаров из 1С: %s", sanitize_error_msg(exc))
 
         await self.sync_state_from_redis_if_stale()
         return await asyncio.to_thread(self.match_order_sync, raw_items)

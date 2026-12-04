@@ -349,12 +349,11 @@ async def _create_1c_order_web_impl(
                 await page.keyboard.press("Enter")
                 await page.wait_for_timeout(800)
 
-            target_items = items if items else [{"name": "Батон нарезной", "qty": 1, "price": 100.0}]
-            logger.info("1С Fresh: Добавление позиций (%d)...", len(target_items))
-            for row_idx, item in enumerate(target_items):
+            if not items:
+                raise ValueError("Нельзя создать заказ в веб-клиенте 1С без товарных позиций")
+            logger.info("1С Fresh: Добавление позиций (%d)...", len(items))
+            for row_idx, item in enumerate(items):
                 await _add_order_row(page, row_idx, item)
-                if row_idx >= 1:
-                    break
 
             logger.info("1С Fresh: Сохранение документа в базу (дискета)...")
             await page.mouse.click(413, 159)
@@ -367,8 +366,10 @@ async def _create_1c_order_web_impl(
             await page.mouse.click(309, 159)
             await page.wait_for_timeout(5000)
 
-            final_num = doc_number or "ТД00-000007"
+            if not doc_number or not str(doc_number).strip():
+                raise RuntimeError("Не удалось прочитать номер созданного документа в веб-клиенте 1С")
+            final_num = str(doc_number).strip()
             logger.info("1С Fresh: Заказ успешно создан и зафиксирован! Номер: %s", final_num)
-            return str(final_num)
+            return final_num
         finally:
             await browser.close()

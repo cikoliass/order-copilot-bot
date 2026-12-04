@@ -1,5 +1,6 @@
 import html
 from typing import Any, Optional
+from app.core.config import settings
 from app.services.schemas import MatchStatus, MatchedItem, OutboundButton
 
 PLAIN_TEXT_PLATFORMS: frozenset[str] = frozenset({"vk", "max"})
@@ -7,6 +8,13 @@ MAX_CARD_LENGTH = 3900
 TRUNCATED_CARD_SLICE = 3750
 MAX_DELETE_BUTTON_ROWS = 4
 ACTION_BUTTONS_PER_ROW = 2
+
+
+def tg_emoji(fallback: str, custom_emoji_id: str = "") -> str:
+    """Рендерит кастом-эмодзи Telegram (<tg-emoji>) при включенной настройке, иначе fallback."""
+    if custom_emoji_id and getattr(settings, "TELEGRAM_USE_CUSTOM_EMOJI", False):
+        return f'<tg-emoji emoji-id="{html.escape(custom_emoji_id)}">{fallback}</tg-emoji>'
+    return fallback
 
 
 def fmt_msg(platform: str, plain: str, html_text: str) -> str:
@@ -28,12 +36,12 @@ def _format_item_lines(idx: int, item: MatchedItem, *, plain: bool) -> tuple[lis
 
     if item.sku_id:
         recalc = (
-            f" ({item.recalculation_hint})"
+            (f" ({item.recalculation_hint})" if item.recalculation_hint else "")
             if plain
             else (f" <i>({esc(item.recalculation_hint)})</i>" if item.recalculation_hint else "")
         )
         note = (
-            f"\n   💬 {item.note}"
+            (f"\n   💬 {item.note}" if item.note else "")
             if plain
             else (f"\n   💬 <i>Комментарий: {esc(item.note)}</i>" if item.note else "")
         )
@@ -101,7 +109,7 @@ def format_copilot_card(
             else f"🎙 <i>Распознано (SpeechKit): «{esc(recognized_speech)}»</i>\n"
         )
 
-    lines.append("📦 Состав заказа:" if plain else "📦 <b>Сводка заказа (Co-Pilot):</b>")
+    lines.append("🧾 Состав заказа:" if plain else "🧾 <b>Сводка заказа (Co-Pilot):</b>")
     if delivery_date:
         lines.append(
             f"📅 Дата доставки: {delivery_date}"
@@ -157,16 +165,28 @@ def format_copilot_card(
     return _truncate_card_safely("\n".join(lines), plain=plain)
 
 
-def get_default_buttons(items_data: Any = 0) -> list[list[OutboundButton]]:
-    """Стандартные кнопки Co-Pilot с быстрыми действиями."""
+def get_default_buttons(
+    items_data: Any = 0,
+    draft_id: Optional[str] = None,
+    revision: Optional[int] = None,
+) -> list[list[OutboundButton]]:
+    """Стандартные интуитивные кнопки Co-Pilot с быстрыми действиями и привязкой к ревизии корзины."""
+    confirm_payload = (
+        f"copilot:confirm:{str(draft_id)[:8]}:{int(revision)}"
+        if draft_id and revision is not None
+        else "copilot:confirm"
+    )
+    send_btn_emoji = (getattr(settings, "TELEGRAM_EMOJI_SEND_BTN_ID", "") or "").strip() or None
     buttons: list[list[OutboundButton]] = [
         [
-            OutboundButton(text="✅ Подтвердить", payload="copilot:confirm"),
-            OutboundButton(text="❌ Отменить", payload="copilot:cancel"),
+            OutboundButton(
+                text="🚀  ОТПРАВИТЬ ЗАКАЗ  ➔",
+                payload=confirm_payload,
+                style="success",
+                icon_custom_emoji_id=send_btn_emoji,
+            )
         ],
-        [
-            OutboundButton(text="✨ Идеальный заказ", payload="copilot:predict"),
-        ],
+        [OutboundButton(text="🗑 Отменить заказ", payload="copilot:cancel", style="danger")],
     ]
 
     items_list = (
@@ -192,6 +212,11 @@ def get_default_buttons(items_data: Any = 0) -> list[list[OutboundButton]]:
 
     count = len(items_list)
     if 1 <= count <= MAX_DELETE_BUTTON_ROWS:
-        buttons.append([OutboundButton(text=f"❌ Поз. #{i}", payload=f"copilot:del:{i}") for i in range(1, count + 1)])
+        buttons.append([OutboundButton(text=f"✖️ Убрать #{i}", payload=f"copilot:del:{i}") for i in range(1, count + 1)])
+
+    buttons.append([
+        OutboundButton(text="⭐ Идеальный заказ", payload="copilot:predict"),
+        OutboundButton(text="📦 Мои заказы", payload="copilot:my_orders"),
+    ])
 
     return buttons

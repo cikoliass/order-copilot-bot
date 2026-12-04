@@ -44,14 +44,15 @@ async def _read_limited_stream(
 
 
 def _resolve_and_pin_safe_ip(hostname: str) -> Optional[str]:
-    """Однократный DNS-резолв с проверкой всех IP для закрытия TOCTOU при DNS Rebinding."""
+    """Однократный DNS-резолв с проверкой всех IP и приоритетом IPv4 для закрытия TOCTOU при DNS Rebinding."""
     try:
         addr_info = socket.getaddrinfo(hostname, 443, type=socket.SOCK_STREAM)
     except OSError:
         return None
     if not addr_info:
         return None
-    resolved_ips: list[str] = []
+    ipv4_ips: list[str] = []
+    other_ips: list[str] = []
     for item in addr_info:
         ip_str = item[4][0]
         try:
@@ -60,8 +61,13 @@ def _resolve_and_pin_safe_ip(hostname: str) -> Optional[str]:
             return None
         if not is_safe_ip(ip_obj):
             return None
-        resolved_ips.append(ip_str)
-    return resolved_ips[0] if resolved_ips else None
+        if item[0] == socket.AF_INET or ip_obj.version == 4:
+            ipv4_ips.append(ip_str)
+        else:
+            other_ips.append(ip_str)
+    if ipv4_ips:
+        return ipv4_ips[0]
+    return other_ips[0] if other_ips else None
 
 
 async def download_audio(

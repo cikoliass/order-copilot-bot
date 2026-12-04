@@ -80,6 +80,31 @@ class Settings(BaseSettings):
         description="Токен Telegram Bot API",
     )
     TELEGRAM_WEBHOOK_URL: str = Field(default="", description="Публичный URL вебхука Telegram")
+    TELEGRAM_WEBAPP_URL: str = Field(default="", description="HTTPS URL Telegram Mini App")
+    TELEGRAM_USE_CUSTOM_EMOJI: bool = Field(
+        default=True,
+        description="Включить кастом-эмодзи Telegram (<tg-emoji>) при наличии Premium/Fragment статуса у бота",
+    )
+    TELEGRAM_EMOJI_PENDING_ID: str = Field(
+        default="5386367538735104399",
+        description="Telegram custom_emoji_id для статуса ожидания (⏳)",
+    )
+    TELEGRAM_EMOJI_AMOUNT_ID: str = Field(
+        default="5372981976804366741",
+        description="Telegram custom_emoji_id для иконки суммы (💰)",
+    )
+    TELEGRAM_EMOJI_DELIVERY_ID: str = Field(
+        default="5431449001532594346",
+        description="Telegram custom_emoji_id для иконки доставки (📅)",
+    )
+    TELEGRAM_EMOJI_SUCCESS_ID: str = Field(
+        default="5206607081334906820",
+        description="Telegram custom_emoji_id для иконки успеха (✅)",
+    )
+    TELEGRAM_EMOJI_SEND_BTN_ID: str = Field(
+        default="",
+        description="Telegram custom_emoji_id для иконки на главной кнопке отправки (icon_custom_emoji_id)",
+    )
     TELEGRAM_PROXY: Optional[str] = Field(
         default=None,
         description="HTTP/SOCKS5 прокси для обращений к Telegram Bot API (например: http://127.0.0.1:17890)",
@@ -100,14 +125,9 @@ class Settings(BaseSettings):
 
     # 1C Integration
     USE_1C_WEB: bool = Field(default=True, description="Использовать веб-клиент 1С (Playwright) для боевого проведения")
-    USE_MOCK_1C: bool = Field(default=False, description="Использовать Mock 1C вместо боевого сервера")
-    MOCK_1C_URL: str = Field(
-        default="http://127.0.0.1:8080/api/v1/mock-1c/orders",
-        description="Эндпоинт Mock 1C",
-    )
     ONEC_URL: str = Field(
-        default="http://127.0.0.1:8080/api/v1/mock-1c/orders",
-        description="Эндпоинт создания заказа в 1С (боевой или Mock)",
+        default="",
+        description="Эндпоинт создания заказа в 1С (боевой HTTP-сервис)",
     )
     ONEC_USER: Optional[str] = Field(default=None, description="Пользователь HTTP-сервиса 1С")
     ONEC_PASSWORD: Optional[str] = Field(default=None, description="Пароль HTTP-сервиса 1С")
@@ -122,6 +142,10 @@ class Settings(BaseSettings):
     ONEC_FRESH_USER: Optional[str] = Field(default=None, description="Логин пользователя 1С:Fresh")
     ONEC_FRESH_PASSWORD: Optional[str] = Field(default=None, description="Пароль пользователя 1С:Fresh")
     ONEC_TIMEOUT_SEC: float = Field(default=90.0, description="Таймаут обращения к 1С в секундах")
+    DEFAULT_1C_COUNTERPARTY_GUID: str = Field(
+        default="5a4fdcc0-7dde-11df-90de-000b0d4caf68",
+        description="Дефолтный GUID контрагента 1С для свободного/демо-режима при отсутствии привязки",
+    )
 
     # Bitrix24 Integration
     BITRIX_WEBHOOK_URL: Optional[str] = Field(

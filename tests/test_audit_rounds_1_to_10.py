@@ -32,7 +32,6 @@ from app.services.integrations import _sanitize_error_msg, integrations_service
 from app.services.matcher import CatalogSKU, catalog_matcher
 from app.services.parser_yandex import _call_yandex_gpt
 from app.services.schemas import CartIntentResult, ExtractedOrder, InboundMessage, MatchedItem, MatchStatus, RawItem
-from mock_server.main import IDEMPOTENCY_STORE, SAVED_ORDERS, Mock1COrderItem, Mock1COrderRequest, create_order_in_1c
 
 
 # --- РАУНД 1: SSRF / DNS Rebinding (TOCTOU) и изоляция токена MAX ---
@@ -128,7 +127,8 @@ async def test_round3_negation_in_cart_edit():
         ]
     }
 
-    with patch("app.api.gateway._apply_analog_swap", new_callable=AsyncMock) as mock_analog, \
+    with patch.object(settings, "REQUIRE_CLIENT_AUTH", False), \
+         patch("app.api.gateway._apply_analog_swap", new_callable=AsyncMock) as mock_analog, \
          patch("app.api.gateway._apply_round_pack", new_callable=AsyncMock) as mock_round, \
          patch("app.api.gateway.analyze_cart_intent", new_callable=AsyncMock) as mock_intent:
         mock_intent.return_value = CartIntentResult(action="unknown")
@@ -181,13 +181,17 @@ async def test_round4_live_catalog_validation_on_order_confirmation():
     }
     await redis_client.set_order_draft(session_id, draft)
 
-    with patch("app.api.gateway.dispatcher.send", new_callable=AsyncMock) as mock_send:
+    with patch.object(settings, "REQUIRE_CLIENT_AUTH", False), \
+         patch("app.api.gateway.dispatcher.send", new_callable=AsyncMock) as mock_send:
         # Ситуация 1: Товар попал в стоп-лист до нажатия «Подтвердить»
         catalog_matcher._stop_list.add("SKU-TOMATO")
         await execute_order_confirmation(session_id, "telegram", "chat_r4", "user_r4")
-
-        # Должно быть отправлено сообщение об ошибке (товар отсутствует на складе)
+        # Первый вызов фиксирует изменение остатка и просит переподтвердить
         assert mock_send.called
+        assert "Цены или остатки обновились" in mock_send.call_args[0][0].text
+
+        # Повторное подтверждение при товаре в стоп-листе блокируется валидатором
+        await execute_order_confirmation(session_id, "telegram", "chat_r4", "user_r4")
         sent_text = mock_send.call_args[0][0].text
         assert "Товары отсутствуют на складе" in sent_text
 
@@ -201,9 +205,14 @@ async def test_round4_live_catalog_validation_on_order_confirmation():
         with patch("app.services.integrations.integrations_service.send_order", new_callable=AsyncMock) as mock_send_order:
             from app.services.integrations import IntegrationResult
             mock_send_order.return_value = IntegrationResult(status="success", document_number="ЗК-1111", state="ОК")
+            # При изменении цены первый вызов не отправляет заказ сразу, а обновляет черновик и просит переподтверждения
             await execute_order_confirmation(session_id, "telegram", "chat_r4", "user_r4")
+            mock_send_order.assert_not_called()
+            updated_draft = await redis_client.get_order_draft(session_id)
+            assert updated_draft["matched_items"][0]["price"] == 200.0
 
-            # В 1С должна уйти актуальная цена 200.0, а не 100.0
+            # После повторного подтверждения в 1С уходит актуальная цена 200.0
+            await execute_order_confirmation(session_id, "telegram", "chat_r4", "user_r4")
             call_items = mock_send_order.call_args[1]["valid_items"]
             assert call_items[0].price == 200.0
             assert math.isclose(call_items[0].total_sum, 1000.0)
@@ -299,27 +308,16 @@ def test_round8_ffmpeg_concurrency_and_limits():
         assert "-t" in call_args and call_args[call_args.index("-t") + 1] == "120"
 
 
-# --- РАУНД 9: Ограничение памяти в Mock 1C и безопасный bind портов docker-compose ---
+# --- РАУНД 9: Отсутствие Mock 1C и безопасный bind портов docker-compose ---
 @pytest.mark.asyncio
 async def test_round9_mock_1c_bounded_storage_and_docker_compose():
-    # 1. Проверяем docker-compose.yml на привязку к 127.0.0.1
+    # 1. Проверяем docker-compose.yml на привязку к 127.0.0.1 и отсутствие mock-1c и захардкоженных паролей
     with open("docker-compose.yml", "r", encoding="utf-8") as f:
         dc_text = f.read()
     assert "127.0.0.1:8001:8001" in dc_text
-    assert "127.0.0.1:8080:8080" in dc_text
     assert '"8001:8001"' not in dc_text
-    assert '"8080:8080"' not in dc_text
-
-    # 2. Проверяем ограничение памяти в mock_server
-    req = Mock1COrderRequest(
-        client_id="test_client",
-        items=[Mock1COrderItem(sku_id="SKU-1", qty=1, price=100)],
-        idempotency_key="mock_key_test",
-    )
-    for _ in range(5):
-        await create_order_in_1c(req)
-    assert len(SAVED_ORDERS) <= 1000
-    assert len(IDEMPOTENCY_STORE) <= 2000
+    assert "mock-1c" not in dc_text
+    assert "changeme_" not in dc_text
 
 
 # --- РАУНД 10: Защита от Prompt Injection в YandexGPT и схемы данных ---

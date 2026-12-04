@@ -3,6 +3,8 @@ import logging
 from typing import Any, Optional
 import httpx
 from app.core.concurrency import spawn_background_task
+from app.core.config import settings
+from app.core.security import sanitize_error_msg
 from app.services.cart import is_duplicate_update_async, process_inbound_core
 from app.services.channel_parsers import (
     build_green_api_host,
@@ -181,7 +183,7 @@ async def run_telegram_polling_bridge(token: str) -> None:
             try:
                 await process_inbound_core(inbound)
             except Exception as exc:
-                logger.exception("Ошибка обработки входящего сообщения: %s", redact_dispatcher_secrets(exc))
+                logger.error("Ошибка обработки входящего сообщения: %s", sanitize_error_msg(redact_dispatcher_secrets(exc)))
                 try:
                     await message.answer("⚠️ Ошибка при обработке заказа. Попробуйте еще раз.")
                 except Exception:
@@ -202,13 +204,23 @@ async def run_telegram_polling_bridge(token: str) -> None:
                 try:
                     await process_inbound_core(inbound)
                 except Exception as exc:
-                    logger.exception("Ошибка обработки callback: %s", redact_dispatcher_secrets(exc))
+                    logger.error("Ошибка обработки callback: %s", sanitize_error_msg(redact_dispatcher_secrets(exc)))
             try:
                 await callback.answer()
             except Exception:
                 pass
 
         logger.info("📡 Запуск Telegram Long-Polling (локальный режим без вебхука)...")
+        webapp_url = (getattr(settings, "TELEGRAM_WEBAPP_URL", "") or "").strip()
+        if webapp_url.startswith("https://"):
+            try:
+                from aiogram.types import MenuButtonWebApp, WebAppInfo
+
+                await bot.set_chat_menu_button(
+                    menu_button=MenuButtonWebApp(text="📱 Приложение", web_app=WebAppInfo(url=webapp_url))
+                )
+            except Exception as mb_err:
+                logger.warning("Не удалось установить MenuButtonWebApp: %s", sanitize_error_msg(mb_err))
         await bot.delete_webhook(drop_pending_updates=False)
         await dp.start_polling(bot)
     except asyncio.CancelledError:

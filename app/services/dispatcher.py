@@ -120,43 +120,121 @@ class OmnichannelDispatcher:
             logger.error("Ошибка отправки сообщения в %s: %s", platform, sanitize_error_msg(_redact_dispatcher_secrets(exc)))
             return False
 
+    async def send_document(
+        self,
+        platform: str,
+        chat_id: str,
+        file_bytes: bytes,
+        filename: str,
+        caption: str = "",
+    ) -> bool:
+        """Отправка PDF-файла (фактуры) пользователю в мессенджер."""
+        plat = platform.lower().strip()
+        if plat != "telegram":
+            return False
+        bot = get_telegram_bot()
+        if not bot:
+            return False
+        from aiogram.types import BufferedInputFile
+
+        target_chat_id: int | str = int(chat_id) if chat_id.lstrip("-").isdigit() else chat_id
+        try:
+            await bot.send_document(
+                chat_id=target_chat_id,
+                document=BufferedInputFile(file_bytes, filename=filename),
+                caption=caption or None,
+                parse_mode="HTML" if caption else None,
+            )
+            return True
+        except Exception as exc:
+            logger.warning("Не удалось отправить PDF-документ в Telegram: %s", sanitize_error_msg(_redact_dispatcher_secrets(exc)))
+            return False
+
     async def _send_telegram(self, msg: OutboundMessage) -> bool:
         bot = get_telegram_bot()
         if not bot:
             logger.warning("TELEGRAM_BOT_TOKEN не задан. Сообщение не отправлено в Telegram.")
             return False
 
-        from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+        from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 
         reply_markup = None
         if msg.buttons:
-            reply_markup = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text=b.text, callback_data=b.payload) for b in row]
-                for row in msg.buttons
-            ])
+            tg_rows: list[list[InlineKeyboardButton]] = []
+            for row in msg.buttons:
+                tg_row: list[InlineKeyboardButton] = []
+                for b in row:
+                    btn_kwargs: dict[str, Any] = {"text": b.text}
+                    if getattr(b, "style", None):
+                        btn_kwargs["style"] = b.style
+                    if getattr(b, "icon_custom_emoji_id", None) and getattr(settings, "TELEGRAM_USE_CUSTOM_EMOJI", False):
+                        btn_kwargs["icon_custom_emoji_id"] = b.icon_custom_emoji_id
+                    if b.web_app_url:
+                        btn_kwargs["web_app"] = WebAppInfo(url=b.web_app_url)
+                    else:
+                        btn_kwargs["callback_data"] = b.payload
+                    tg_row.append(InlineKeyboardButton(**btn_kwargs))
+                if tg_row:
+                    tg_rows.append(tg_row)
+            if tg_rows:
+                reply_markup = InlineKeyboardMarkup(inline_keyboard=tg_rows)
         target_chat_id: int | str = int(msg.chat_id) if msg.chat_id.lstrip("-").isdigit() else msg.chat_id
 
         try:
-            await bot.send_message(
+            sent = await bot.send_message(
                 chat_id=target_chat_id,
                 text=msg.text,
                 parse_mode=msg.parse_mode,
                 reply_markup=reply_markup,
             )
+            self.last_tg_message_id = getattr(sent, "message_id", None)
             return True
         except Exception as exc:
             logger.warning("Сбой отправки с форматированием HTML (%s). Пробуем plain text...", sanitize_error_msg(_redact_dispatcher_secrets(exc)))
             try:
-                await bot.send_message(
+                sent = await bot.send_message(
                     chat_id=target_chat_id,
                     text=html_to_plain_text(msg.text),
                     parse_mode=None,
                     reply_markup=reply_markup,
                 )
+                self.last_tg_message_id = getattr(sent, "message_id", None)
                 return True
             except Exception as exc2:
                 logger.error("Ошибка Telegram API при отправке через aiogram: %s", sanitize_error_msg(_redact_dispatcher_secrets(exc2)))
                 return False
+
+    async def edit_telegram_message(
+        self,
+        chat_id: str,
+        message_id: int,
+        text: str,
+        buttons: Optional[list[list[Any]]] = None,
+    ) -> bool:
+        """Обновляет существующее сообщение в Telegram (для интерактивного таймера отмены)."""
+        bot = get_telegram_bot()
+        if not bot or not message_id:
+            return False
+        from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+        reply_markup = None
+        if buttons:
+            reply_markup = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text=b.text, callback_data=b.payload) for b in row]
+                for row in buttons
+            ])
+        target_chat_id: int | str = int(chat_id) if chat_id.lstrip("-").isdigit() else chat_id
+        try:
+            await bot.edit_message_text(
+                chat_id=target_chat_id,
+                message_id=message_id,
+                text=text,
+                parse_mode="HTML",
+                reply_markup=reply_markup,
+            )
+            return True
+        except Exception:
+            return False
 
     async def _send_vk(self, msg: OutboundMessage) -> bool:
         token = settings.VK_GROUP_TOKEN

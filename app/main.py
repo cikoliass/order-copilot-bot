@@ -6,12 +6,14 @@ from typing import Any, AsyncIterator
 import httpx
 from fastapi import FastAPI, Response, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from app.api.gateway import (
     router as gateway_router,
     wait_pending_inbound_tasks,
 )
+from app.api.webapp import webapp_router
 from app.core.config import settings
 from app.core.database import engine, init_db
 from app.core.http import close_http_clients
@@ -57,8 +59,9 @@ def _payload_too_large_response(detail: str) -> Response:
 
 async def _register_telegram_webhook() -> None:
     wh_payload: dict[str, Any] = {"url": settings.TELEGRAM_WEBHOOK_URL}
-    if settings.WEBHOOK_SECRET:
-        wh_payload["secret_token"] = settings.WEBHOOK_SECRET
+    tg_secret = (settings.TELEGRAM_WEBHOOK_SECRET or settings.WEBHOOK_SECRET or "").strip()
+    if tg_secret:
+        wh_payload["secret_token"] = tg_secret
     try:
         async with httpx.AsyncClient(proxy=settings.TELEGRAM_PROXY, timeout=TELEGRAM_WEBHOOK_TIMEOUT_SEC) as client:
             res = await client.post(
@@ -93,6 +96,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 "использует дефолтное значение или короче %d символов!",
                 MIN_PROD_WEBHOOK_SECRET_LEN,
             )
+
+    if (settings.APP_ENV or "").lower().strip() == "production":
+        for env_name, url_val in (
+            ("ONEC_ODATA_URL", settings.ONEC_ODATA_URL),
+            ("ONEC_WEB_URL", settings.ONEC_WEB_URL),
+            ("ONEC_URL", settings.ONEC_URL),
+            ("BITRIX_WEBHOOK_URL", settings.BITRIX_WEBHOOK_URL),
+        ):
+            clean_url = (url_val or "").strip()
+            if clean_url and not clean_url.lower().startswith("https://"):
+                logger.critical("Небезопасный URL интеграции %s в production (требуется https://)", env_name)
+                raise RuntimeError(f"Insecure integration URL for {env_name}: https:// is required in production")
 
     try:
         await init_db()
@@ -200,13 +215,27 @@ class SecurityHeadersMiddleware:
         async def send_with_security_headers(message: Message) -> None:
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(scope=message)
+                is_webapp = str(scope.get("path", "")).startswith("/webapp")
                 headers["X-Content-Type-Options"] = "nosniff"
-                headers["X-Frame-Options"] = "DENY"
+                if not is_webapp:
+                    headers["X-Frame-Options"] = "DENY"
                 headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
                 headers["X-XSS-Protection"] = "1; mode=block"
-                headers["Permissions-Policy"] = "geolocation=(), camera=(), microphone=()"
+                headers["Permissions-Policy"] = (
+                    "geolocation=(), camera=(), microphone=(self)"
+                    if is_webapp
+                    else "geolocation=(), camera=(), microphone=()"
+                )
                 headers["X-Permitted-Cross-Domain-Policies"] = "none"
-                headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+                if is_webapp:
+                    headers["Content-Security-Policy"] = (
+                        "default-src 'self' https://telegram.org; "
+                        "script-src 'self' 'unsafe-inline' https://telegram.org; "
+                        "style-src 'self' 'unsafe-inline'; "
+                        "frame-ancestors https://web.telegram.org https://*.telegram.org"
+                    )
+                else:
+                    headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
                 headers["Cache-Control"] = "no-store"
                 if is_https:
                     headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
@@ -273,6 +302,14 @@ app.add_middleware(SecurityHeadersMiddleware)
 
 
 app.include_router(gateway_router)
+app.include_router(webapp_router)
+
+_webapp_assets_dir = settings.BASE_DIR / "webapp" / "dist" / "assets" if hasattr(settings, "BASE_DIR") else None
+if _webapp_assets_dir is None:
+    from app.core.config import BASE_DIR as _BASE_DIR
+    _webapp_assets_dir = _BASE_DIR / "webapp" / "dist" / "assets"
+if _webapp_assets_dir.exists():
+    app.mount("/webapp/assets", StaticFiles(directory=str(_webapp_assets_dir)), name="webapp_assets")
 
 
 @app.get("/", tags=["Info"])

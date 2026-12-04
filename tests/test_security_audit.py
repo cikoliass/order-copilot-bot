@@ -166,19 +166,25 @@ async def test_rate_limiter_sub_millisecond_burst_protection():
 @pytest.mark.asyncio
 async def test_onec_stock_update_nan_rejection():
     """Тест 6: Защита вебхука остатков 1С от передачи NaN, Infinity и отрицательных остатков."""
-    settings.APP_ENV = "test"
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main_app), base_url="http://test") as client:
-        # Отправка NaN
-        res_nan = await client.post("/webhook/1c/stock", json={"sku_id": "SKU-1", "stock_quantity": "NaN"})
-        assert res_nan.status_code == 422, "NaN должен вызывать ошибку валидации 422"
+    from unittest.mock import patch
 
-        # Отправка отрицательного остатка
-        res_neg = await client.post("/webhook/1c/stock", json={"sku_id": "SKU-1", "stock_quantity": -10.0})
-        assert res_neg.status_code == 422, "Отрицательный остаток должен вызывать ошибку валидации 422"
+    wh_secret = "test_webhook_secret_key_2026"
+    headers = {"X-Webhook-Secret": wh_secret}
+    with patch.object(settings, "APP_ENV", "test"), \
+         patch.object(settings, "WEBHOOK_SECRET", wh_secret), \
+         patch.object(settings, "INTERNAL_WEBHOOK_SECRET", ""):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main_app), base_url="http://test") as client:
+            # Отправка NaN
+            res_nan = await client.post("/webhook/1c/stock", json={"sku_id": "SKU-1", "stock_quantity": "NaN"}, headers=headers)
+            assert res_nan.status_code == 422, "NaN должен вызывать ошибку валидации 422"
 
-        # Отправка валидного остатка
-        res_valid = await client.post("/webhook/1c/stock", json={"sku_id": "SKU-1", "stock_quantity": 25.0})
-        assert res_valid.status_code == 200
+            # Отправка отрицательного остатка
+            res_neg = await client.post("/webhook/1c/stock", json={"sku_id": "SKU-1", "stock_quantity": -10.0}, headers=headers)
+            assert res_neg.status_code == 422, "Отрицательный остаток должен вызывать ошибку валидации 422"
+
+            # Отправка валидного остатка
+            res_valid = await client.post("/webhook/1c/stock", json={"sku_id": "SKU-1", "stock_quantity": 25.0}, headers=headers)
+            assert res_valid.status_code == 200
 
 
 def test_order_item_cap_protection():
@@ -344,10 +350,17 @@ async def test_audit_iter4_streaming_body_limit_returns_413_and_rate_limit_befor
         for _ in range(3):
             yield b"x" * (512 * 1024)  # 1.5 MB > 1 MB limit
 
+    wh_secret = "test_webhook_secret_key_2026"
     with patch.object(settings, "APP_ENV", "test"), \
+         patch.object(settings, "WEBHOOK_SECRET", wh_secret), \
+         patch.object(settings, "TELEGRAM_WEBHOOK_SECRET", ""), \
          patch.object(settings, "MAX_REQUEST_BODY_SIZE_MB", 1):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main_app), base_url="http://test") as client:
-            resp = await client.post("/webhook/telegram", content=huge_stream(), headers={"Content-Type": "application/json"})
+            resp = await client.post(
+                "/webhook/telegram",
+                content=huge_stream(),
+                headers={"Content-Type": "application/json", "X-Webhook-Secret": wh_secret},
+            )
             assert resp.status_code == 413
             assert "Payload Too Large" in resp.text
 
@@ -445,9 +458,10 @@ async def test_audit_iter6_llm_target_sku_stripped_and_max_token_isolated():
 
 @pytest.mark.asyncio
 async def test_audit_iter7_credential_masking_and_mock_idempotency_scoping():
-    """Итерация #7: URL-пароли и bot-токены маскируются; Mock 1C изолирует idempotency_key по client_id."""
+    """Итерация #7: URL-пароли, токены и секреты вебхуков маскируются; OData проверяет idempotency_key."""
+    from unittest.mock import AsyncMock, MagicMock, patch
     from app.core.security import mask_url_credentials, sanitize_error_msg
-    from mock_server.main import Mock1COrderItem, Mock1COrderRequest, create_order_in_1c
+    from app.services.client_1c_odata import create_1c_order_odata
 
     masked = mask_url_credentials("redis://:super_secret_redis_pw@redis:6379/0")
     assert "super_secret_redis_pw" not in masked
@@ -457,17 +471,27 @@ async def test_audit_iter7_credential_masking_and_mock_idempotency_scoping():
     assert "ABCdef_XYZ" not in err_san
     assert ":pw@" not in err_san
 
-    r1 = await create_order_in_1c(Mock1COrderRequest(
-        client_id="client_A",
-        items=[Mock1COrderItem(sku_id="SKU-1", qty=1, price=100)],
-        idempotency_key="shared-idem-key",
-    ))
-    r2 = await create_order_in_1c(Mock1COrderRequest(
-        client_id="client_B",
-        items=[Mock1COrderItem(sku_id="SKU-1", qty=1, price=100)],
-        idempotency_key="shared-idem-key",
-    ))
-    assert r1.document_number != r2.document_number
+    with patch.object(settings, "TELEGRAM_WEBHOOK_SECRET", "super_tg_wh_secret_123"):
+        assert "super_tg_wh_secret_123" not in sanitize_error_msg("err super_tg_wh_secret_123")
+
+    mock_client = AsyncMock()
+    idem_resp = MagicMock()
+    idem_resp.status_code = 200
+    idem_resp.json.return_value = {"value": [{"Number": "ТД00-000777"}]}
+    mock_client.get = AsyncMock(return_value=idem_resp)
+
+    valid_guid = "5a4fdcc0-7dde-11df-90de-000b0d4caf68"
+    with patch.object(settings, "ONEC_ODATA_URL", "https://1c.example.com/odata/standard.odata/"), \
+         patch.object(settings, "ONEC_FRESH_USER", "user"), \
+         patch.object(settings, "ONEC_FRESH_PASSWORD", "pass"), \
+         patch("app.services.client_1c_odata.get_http_client", return_value=mock_client):
+        doc_num = await create_1c_order_odata(
+            items=[{"name": "Товар", "qty": 1, "price": 100, "unit": "кг"}],
+            counterparty_guid=valid_guid,
+            idempotency_key="order-idem-001",
+        )
+        assert doc_num == "ТД00-000777"
+        mock_client.post.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -489,4 +513,161 @@ async def test_audit_iter8_forbidden_defaults_and_scripts_no_hardcoded_creds():
          patch.object(settings, "ONEC_FRESH_PASSWORD", ""):
         with pytest.raises(RuntimeError):
             get_1c_web_credentials()
+
+
+@pytest.mark.asyncio
+async def test_audit_hardening_odata_strict_and_cart_revision_and_outbox_lease():
+    """Проверка строгой целостности OData, ревизий подтверждения корзины и lease_token в Outbox."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from app.core.database import (
+        OrderOutbox,
+        async_session_factory,
+        claim_outbox_entries,
+        init_db,
+        mark_outbox_success,
+        save_order_with_outbox,
+        update_order_status_by_document_number,
+    )
+    from app.services.cart import _handle_action_callback
+    from app.services.client_1c_odata import _nom_cache, create_1c_order_odata
+
+    # 1. OData отклоняет невалидный контрагент при REQUIRE_CLIENT_AUTH=True и неизвестную номенклатуру без подстановок
+    with patch.object(settings, "REQUIRE_CLIENT_AUTH", True), \
+         patch.object(settings, "ONEC_ODATA_URL", "https://1c.example.com/odata/standard.odata/"), \
+         patch.object(settings, "ONEC_FRESH_USER", "user"), \
+         patch.object(settings, "ONEC_FRESH_PASSWORD", "pass"):
+        with pytest.raises(ValueError, match="GUID контрагента"):
+            await create_1c_order_odata(
+                items=[{"name": "Томаты", "qty": 1, "price": 100, "unit": "кг"}],
+                counterparty_guid="not-a-guid",
+            )
+
+        _nom_cache.clear()
+        mock_client = AsyncMock()
+        nom_resp = MagicMock()
+        nom_resp.status_code = 200
+        nom_resp.json.return_value = {"value": [{"Description": "Яблоки свежие", "Ref_Key": "11111111-1111-1111-1111-111111111111"}]}
+        mock_client.get = AsyncMock(return_value=nom_resp)
+        with patch("app.services.client_1c_odata.get_http_client", return_value=mock_client):
+            with pytest.raises(ValueError, match="не найден в справочнике"):
+                await create_1c_order_odata(
+                    items=[{"name": "Яблоки", "qty": 1, "price": 100, "unit": "кг"}],
+                    counterparty_guid="5a4fdcc0-7dde-11df-90de-000b0d4caf68",
+                )
+
+    # 2. Устаревшая ревизия кнопки подтверждения отклоняется
+    await redis_client.set_order_draft("sess_rev_test", {
+        "draft_id": "12345678-abcd-ef00-0000-000000000000",
+        "revision": 3,
+        "status": "DRAFT",
+        "matched_items": [{
+            "raw_name": "Томаты", "raw_quantity": 2.0, "raw_unit": "кг",
+            "sku_id": "SKU-1", "catalog_name": "Томаты", "final_quantity": 2.0,
+            "base_unit": "кг", "price": 100.0, "total_sum": 200.0,
+            "status": "RECOGNIZED", "confidence": 0.99,
+        }],
+    })
+    confirmer_mock = AsyncMock()
+    with patch("app.services.cart.dispatcher.send", AsyncMock()):
+        handled = await _handle_action_callback(
+            "copilot:confirm:12345678:2",
+            "sess_rev_test",
+            "telegram",
+            "chat_rev",
+            "user_rev",
+            order_confirmer=confirmer_mock,
+            analog_swapper=AsyncMock(),
+            pack_rounder=AsyncMock(),
+        )
+        assert handled is True
+        confirmer_mock.assert_not_called()
+
+    # 3. Атомарный Outbox с lease_token и точный поиск номера документа
+    await init_db()
+    rec, entries = await save_order_with_outbox(
+        session_id="sess_atomic",
+        platform="telegram",
+        platform_user_id="user_atomic",
+        raw_text="1 кг яблок",
+        delivery_date="завтра",
+        items_data=[],
+        total_amount=100.0,
+        status="CONFIRMED",
+        outbox_payload={"items": []},
+        destinations=("1C",),
+        document_number_1c="ТД-10",
+    )
+    assert rec.id is not None and len(entries) == 1
+    assert await update_order_status_by_document_number("ТД-1", "Отгружен") is None
+    assert await update_order_status_by_document_number("ТД-10", "Отгружен") is not None
+
+    # Переводим в PENDING с текущим next_retry_at для теста lease_token
+    from app.core.database import _utcnow
+    async with async_session_factory() as s:
+        ob = await s.get(OrderOutbox, entries[0].id)
+        ob.status = "PENDING"
+        ob.next_retry_at = _utcnow()
+        await s.commit()
+    claimed = await claim_outbox_entries(limit=50)
+    target = next(c for c in claimed if c.id == entries[0].id)
+    assert target.lease_token is not None
+    assert await mark_outbox_success(target.id, lease_token="wrong-token") is False
+    assert await mark_outbox_success(target.id, lease_token=target.lease_token) is True
+
+
+@pytest.mark.asyncio
+async def test_tma_webapp_auth_and_cart_api():
+    """Проверка HMAC-SHA256 авторизации и REST API /api/webapp/* для Telegram Mini App."""
+    import hashlib
+    import hmac
+    import json
+    import time
+    import urllib.parse
+    from unittest.mock import AsyncMock, patch
+    from app.services.integrations import IntegrationResult
+    from app.services.matcher import catalog_matcher
+
+    bot_token = "123456:TEST_TMA_BOT_TOKEN"
+    user_json = json.dumps({"id": 555001, "first_name": "Chef", "username": "chef_tma"})
+    auth_date = str(int(time.time()))
+    params = {"auth_date": auth_date, "user": user_json}
+    data_check = "\n".join(f"{k}={v}" for k, v in sorted(params.items()))
+    secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
+    sig = hmac.new(secret_key, data_check.encode("utf-8"), hashlib.sha256).hexdigest()
+    init_data = urllib.parse.urlencode({**params, "hash": sig})
+
+    catalog_matcher.reload([
+        {"sku_id": "SKU-TMA-1", "name": "Томаты свежие", "base_unit": "кг", "price": 150.0, "stock_quantity": 50.0, "aliases": ["томаты"]},
+    ])
+
+    with patch.object(settings, "APP_ENV", "test"), \
+         patch.object(settings, "REQUIRE_CLIENT_AUTH", False), \
+         patch.object(settings, "TELEGRAM_BOT_TOKEN", bot_token):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main_app), base_url="http://test") as client:
+            # Без initData -> 401
+            r_unauth = await client.get("/api/webapp/me")
+            assert r_unauth.status_code == 401
+
+            hdr = {"X-Telegram-Init-Data": init_data}
+            r_me = await client.get("/api/webapp/me", headers=hdr)
+            assert r_me.status_code == 200
+            assert r_me.json()["telegram_user_id"] == "555001"
+
+            r_parse = await client.post("/api/webapp/cart/parse", json={"text": "2 кг томаты"}, headers=hdr)
+            assert r_parse.status_code == 200
+            assert len(r_parse.json()["items"]) == 1
+            assert r_parse.json()["total_amount"] == 300.0
+
+            r_patch = await client.patch("/api/webapp/cart/items/0", json={"quantity": 4.0}, headers=hdr)
+            assert r_patch.status_code == 200
+            assert r_patch.json()["total_amount"] == 600.0
+
+            with patch("app.api.webapp.integrations_service.send_order", AsyncMock(return_value=IntegrationResult(status="success", document_number="ТД00-999", state="ОК"))):
+                r_sub = await client.post("/api/webapp/orders/submit", json={"delivery_date": "на завтра"}, headers=hdr)
+                assert r_sub.status_code == 200
+                assert r_sub.json()["document_number"] == "ТД00-999"
+
+            r_ord = await client.get("/api/webapp/orders", headers=hdr)
+            assert r_ord.status_code == 200
+            assert any(o["doc"] == "ТД00-999" for o in r_ord.json()["orders"])
 

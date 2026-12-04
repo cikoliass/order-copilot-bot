@@ -12,27 +12,17 @@ services:
     environment:
       - APP_PORT=8001
       - APP_HOST=0.0.0.0
-      - REDIS_URL=redis://:${REDIS_PASSWORD:-changeme_redis_pass}@redis:6379/0
-      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-copilot}:${POSTGRES_PASSWORD:-changeme_pg_pass}@db:5432/${POSTGRES_DB:-orders_enterprise}
-      - MOCK_1C_URL=http://mock-1c:8080/api/v1/mock-1c/orders
+      - REDIS_URL=redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/0
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-copilot}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@db:5432/${POSTGRES_DB:-orders_enterprise}
     depends_on:
       - redis
       - db
-      - mock-1c
-    restart: unless-stopped
-
-  mock-1c:
-    build: .
-    container_name: order_copilot_mock_1c
-    command: python -m mock_server.main
-    ports:
-      - "127.0.0.1:8080:8080"
     restart: unless-stopped
 
   redis:
     image: redis:7-alpine
     container_name: order_copilot_redis
-    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:-changeme_redis_pass}", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?REDIS_PASSWORD must be set}", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
     # Порт закрыт внутри docker-сети для изоляции
     expose:
       - "6379"
@@ -44,7 +34,7 @@ services:
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-orders_enterprise}
       POSTGRES_USER: ${POSTGRES_USER:-copilot}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme_pg_pass}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
     # Порт закрыт внутри docker-сети для безопасности
     expose:
       - "5432"

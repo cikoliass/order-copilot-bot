@@ -1,12 +1,14 @@
 import asyncio
 import pytest
 from app.services.schemas import InboundMessage
+from app.core.config import settings
 from app.core.redis_client import redis_client
 from app.services.matcher import catalog_matcher
 from app.api.gateway import process_inbound_core
 
 @pytest.mark.asyncio
-async def test_chef_conversational_flow():
+async def test_chef_conversational_flow(monkeypatch):
+    monkeypatch.setattr(settings, "REQUIRE_CLIENT_AUTH", False)
     user_id = "test_chef_777"
 
     # Инициализация тестового каталога

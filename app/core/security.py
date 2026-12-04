@@ -106,11 +106,7 @@ def verify_webhook_auth(
     Проверка подлинности вебхука по переданному секрету или WEBHOOK_SECRET:
     - Защищает эндпоинты от подделки запросов и несанкционированного доступа.
     - Запрещает передачу секрета через URL-параметры (?secret=...) по умолчанию (защита от утечки в логах).
-    - В тестовом окружении без секретов разрешает вызовы.
     """
-    if (settings.APP_ENV or "").lower().strip() == "test":
-        return
-
     explicit = (expected_secret or "").strip()
     expected = explicit if explicit else (settings.WEBHOOK_SECRET or "").strip()
     if expected in FORBIDDEN_DEFAULT_SECRETS or len(expected) < MIN_PROD_WEBHOOK_SECRET_LEN:
@@ -231,6 +227,10 @@ def sanitize_error_msg(err: Exception | str) -> str:
         settings.ONEC_FRESH_PASSWORD,
         settings.YANDEX_API_KEY,
         settings.WEBHOOK_SECRET,
+        settings.TELEGRAM_WEBHOOK_SECRET,
+        settings.WHATSAPP_WEBHOOK_SECRET,
+        settings.MAX_WEBHOOK_SECRET,
+        settings.INTERNAL_WEBHOOK_SECRET,
         settings.VK_SECRET_KEY,
         settings.VK_CONFIRMATION_CODE,
         settings.TELEGRAM_BOT_TOKEN,

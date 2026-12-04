@@ -11,16 +11,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Создание непривилегированного пользователя appuser для безопасной работы без root
 RUN groupadd -r appuser && useradd -r -g appuser -d /app -s /sbin/nologin appuser
 
-# Установка Python-зависимостей
+# Установка Python-зависимостей и системных зависимостей Playwright Chromium (если требуется USE_1C_WEB)
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt \
+    && if pip show playwright >/dev/null 2>&1; then playwright install --with-deps chromium; fi
 
-# Копирование исходного кода (.dockerignore отсекает .env, .git, venv и базы)
-COPY . .
+# Явное копирование рабочих файлов приложения
+COPY app/ ./app/
 
 RUN chown -R appuser:appuser /app
 USER appuser
 
-EXPOSE 8001 8080
+EXPOSE 8001
 
 CMD ["python", "-m", "app.main"]

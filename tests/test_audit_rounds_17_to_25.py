@@ -308,7 +308,8 @@ async def test_round23_webhook_secret_not_leaked_in_logs():
     bot_token = "123456789:ABCDEF_secret_token_bot"
     webhook_secret = "super_classified_webhook_secret_999"
 
-    with patch.object(settings, "TELEGRAM_BOT_TOKEN", bot_token), \
+    with patch.object(settings, "APP_ENV", "test"), \
+         patch.object(settings, "TELEGRAM_BOT_TOKEN", bot_token), \
          patch.object(settings, "TELEGRAM_WEBHOOK_URL", "https://bot.example.com/api/tg"), \
          patch.object(settings, "WEBHOOK_SECRET", webhook_secret), \
          patch.object(settings, "ENABLE_POLLING_BRIDGES", False), \

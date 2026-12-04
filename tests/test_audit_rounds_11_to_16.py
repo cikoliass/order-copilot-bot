@@ -23,7 +23,6 @@ from app.services.parser_yandex import (
     _sanitize_for_llm_boundary,
 )
 from app.services.schemas import MatchStatus, MatchedItem, RawItem
-from mock_server.main import Mock1COrderItem, Mock1COrderRequest
 
 
 # --- РАУНД 11: Prompt Injection: матрешка тегов и регистр ---
@@ -118,13 +117,13 @@ def test_round12_mock_1c_rejects_inf_nan():
     from pydantic import ValidationError
 
     with pytest.raises(ValidationError):
-        Mock1COrderItem(sku_id="SKU-1", qty=float("inf"), price=100.0)
+        RawItem(raw_name="Томат", quantity=float("inf"), unit="кг")
 
     with pytest.raises(ValidationError):
-        Mock1COrderItem(sku_id="SKU-1", qty=float("nan"), price=100.0)
+        RawItem(raw_name="Томат", quantity=float("nan"), unit="кг")
 
     with pytest.raises(ValidationError):
-        Mock1COrderItem(sku_id="SKU-1", qty=100000.0, price=100.0)  # > 50000
+        RawItem(raw_name="Томат", quantity=100000.0, unit="кг")  # > 50000
 
 
 # --- РАУНД 13: Ограничение корзины MAX_CART_ITEMS=50 и дедупликация ---

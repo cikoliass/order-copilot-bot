@@ -1,9 +1,11 @@
 import asyncio
+import hashlib
 import html
 import inspect
 import logging
 import math
 import re
+import urllib.parse
 import uuid
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Awaitable, Callable, Optional
@@ -16,11 +18,12 @@ from app.core.security import sanitize_error_msg, sanitize_log_value
 from app.services.asr_yandex import transcribe_voice_yandex
 from app.services.bitrix_sync import HORECA_SYNONYMS, sync_catalog_from_bitrix
 from app.services.dispatcher import dispatcher
-from app.services.formatter import fmt_msg, format_copilot_card, get_default_buttons
+from app.services.formatter import fmt_msg, format_copilot_card, get_default_buttons, tg_emoji
 from app.services.integrations import integrations_service
 from app.services.matcher import catalog_matcher
 from app.services.media import download_audio, download_telegram_file
 from app.services.parser_yandex import analyze_cart_intent, extract_order_from_text
+from app.services.pdf_invoice import generate_invoice_pdf
 from app.services.predictor import order_predictor
 from app.services.schemas import (
     MAX_CART_ITEMS,
@@ -383,6 +386,12 @@ async def verify_draft_ownership(
     return True, (binding.counterparty_1c_id if binding and binding.counterparty_1c_id else None)
 
 
+def _bump_draft_revision(draft: dict[str, Any]) -> int:
+    rev = int(draft.get("revision") or 0) + 1
+    draft["revision"] = rev
+    return rev
+
+
 async def save_and_send_card(
     session_id: str,
     platform: str,
@@ -392,6 +401,7 @@ async def save_and_send_card(
     missing_hints: Optional[list[MatchedItem]] = None,
 ) -> None:
     draft.setdefault("draft_id", str(uuid.uuid4()))
+    draft.setdefault("revision", 1)
     draft.setdefault("status", "DRAFT")
     await redis_client.set_order_draft(session_id, draft)
     matched_items = [MatchedItem.model_validate(it) for it in draft.get("matched_items", [])]
@@ -407,7 +417,11 @@ async def save_and_send_card(
             platform=platform,
             chat_id=chat_id,
             text=card,
-            buttons=get_default_buttons(matched_items),
+            buttons=get_default_buttons(
+                matched_items,
+                draft_id=draft["draft_id"],
+                revision=draft["revision"],
+            ),
         )
     )
 
@@ -436,6 +450,7 @@ async def apply_cart_delete(
         return True
 
     draft["matched_items"] = items
+    _bump_draft_revision(draft)
     plain_p = f"🗑 Позиция «{name}» удалена из заказа.\n\n" if by_name else f"🗑 Позиция #{idx + 1} «{name}» удалена.\n\n"
     html_p = (
         f"🗑 <i>Позиция «{html.escape(name)}» удалена из заказа.</i>\n\n"
@@ -486,6 +501,7 @@ async def apply_cart_update(
 
     items[idx] = re_matched[0].model_dump()
     draft["matched_items"] = items
+    _bump_draft_revision(draft)
     prefix = fmt_msg(
         platform,
         f"✏️ Позиция #{idx + 1} изменена на {new_qty:g} {target_unit}.\n\n",
@@ -541,6 +557,7 @@ async def apply_analog_swap(
     if not merged:
         items[target_idx] = new_item.model_dump()
     draft["matched_items"] = items
+    _bump_draft_revision(draft)
     prefix = fmt_msg(
         platform,
         f"🔄 Позиция #{target_idx + 1} заменена на аналог «{analog_name}»!\n\n",
@@ -575,6 +592,7 @@ async def apply_round_pack(
 
     items[target_idx] = re_matched[0].model_dump()
     draft["matched_items"] = items
+    _bump_draft_revision(draft)
     prefix = fmt_msg(
         platform,
         f"📦 Позиция #{target_idx + 1} округлена до упаковки ({new_qty:g} {unit})!\n\n",
@@ -600,6 +618,7 @@ async def apply_cart_add(
     draft["matched_items"] = [it.model_dump() for it in merged]
     if delivery_date:
         draft["delivery_date"] = delivery_date
+    _bump_draft_revision(draft)
     prefix = fmt_msg(platform, "➕ Добавлено в текущий заказ:\n\n", "➕ <i>Добавлено в текущий заказ:</i>\n\n")
     await save_and_send_card(session_id, platform, chat_id, draft, prefix=prefix)
     return True
@@ -723,6 +742,7 @@ async def handle_predict_command(
     )
     draft = {
         "draft_id": str(uuid.uuid4()),
+        "revision": 1,
         "status": "DRAFT",
         "raw_text": "[ИИ: Идеальный заказ]",
         "delivery_date": "Завтра",
@@ -736,6 +756,7 @@ async def _sync_items_against_live_catalog(
     all_items: list[MatchedItem],
 ) -> tuple[bool, list[tuple[MatchedItem, float]]]:
     """Синхронизирует черновик с актуальными остатками, стоп-листом и ценами каталога."""
+    await catalog_matcher.sync_state_from_redis_if_stale()
     has_catalog = bool(catalog_matcher.catalog)
     cart_changed = False
     insufficient_stock_items: list[tuple[MatchedItem, float]] = []
@@ -751,24 +772,28 @@ async def _sync_items_against_live_catalog(
             continue
         live_sku = catalog_matcher.get_sku_by_id(it.sku_id)
         if has_catalog and live_sku is None:
-            it.is_out_of_stock = True
-            it.status = MatchStatus.OUT_OF_STOCK
-            cart_changed = True
+            if not (it.is_out_of_stock and it.status == MatchStatus.OUT_OF_STOCK):
+                it.is_out_of_stock = True
+                it.status = MatchStatus.OUT_OF_STOCK
+                cart_changed = True
             continue
 
         if live_sku is not None:
             live_stock = catalog_matcher.get_stock(live_sku)
             total_requested = sku_total_qty.get(it.sku_id, it.final_quantity)
             if live_stock <= 0 or it.sku_id in catalog_matcher._stop_list:
+                was_oos = it.is_out_of_stock and it.status == MatchStatus.OUT_OF_STOCK
                 it.is_out_of_stock = True
                 it.status = MatchStatus.OUT_OF_STOCK
                 analog = await catalog_matcher.find_best_analog_async(live_sku, query=it.raw_name)
-                if analog:
+                if analog and it.suggested_analog_sku != analog.sku_id:
                     it.suggested_analog_sku = analog.sku_id
                     it.suggested_analog_name = analog.name
                     it.suggested_analog_price = analog.price
                     it.suggested_analog_unit = analog.base_unit
-                cart_changed = True
+                    cart_changed = True
+                if not was_oos:
+                    cart_changed = True
             elif total_requested > live_stock and it.sku_id not in reported_insufficient_skus:
                 reported_insufficient_skus.add(it.sku_id)
                 report_item = it.model_copy(update={"final_quantity": total_requested})
@@ -899,6 +924,37 @@ async def _validate_items_before_submit(
     return valid_items
 
 
+async def _run_cancel_countdown_tg(
+    session_id: str,
+    draft_id: str,
+    chat_id: str,
+    message_id: int,
+    base_html: str,
+    seconds: int = 60,
+) -> None:
+    """Интерактивный обратный отсчет окна отмены заказа в Telegram (каждую секунду)."""
+    cancel_key = f"cancel_submit:{session_id}:{draft_id}"
+    for rem in range(seconds - 1, -1, -1):
+        await asyncio.sleep(1)
+        flag = await redis_client.get_order_draft(cancel_key)
+        if flag and flag.get("cancelled"):
+            return
+        if rem > 0:
+            await dispatcher.edit_telegram_message(
+                chat_id=chat_id,
+                message_id=message_id,
+                text=f"{base_html}\n\n⏱ <i>Окно отмены: {rem} сек.</i>",
+                buttons=[[OutboundButton(text=f"❌ Отменить отправку ({rem}с)", payload=f"copilot:cancel_submit:{draft_id}")]],
+            )
+        else:
+            await dispatcher.edit_telegram_message(
+                chat_id=chat_id,
+                message_id=message_id,
+                text=f"{base_html}\n\n🔒 <i>Время отмены истекло, заявка передана в работу.</i>",
+                buttons=None,
+            )
+
+
 async def execute_order_confirmation(
     session_id: str,
     platform: str,
@@ -942,7 +998,19 @@ async def execute_order_confirmation(
         cart_changed, insufficient_stock_items = await _sync_items_against_live_catalog(all_items)
         if cart_changed:
             draft["matched_items"] = [it.model_dump() for it in all_items]
-            await redis_client.set_order_draft(session_id, draft)
+            _bump_draft_revision(draft)
+            await save_and_send_card(
+                session_id,
+                platform,
+                chat_id,
+                draft,
+                prefix=fmt_msg(
+                    platform,
+                    "⚠️ Цены или остатки обновились! Проверьте актуальную сумму и подтвердите заказ повторно.\n\n",
+                    "⚠️ <b>Цены или остатки обновились!</b> Пожалуйста, проверьте актуальную сумму и подтвердите заказ повторно.\n\n",
+                ),
+            )
+            return
 
         valid_items = await _validate_items_before_submit(all_items, insufficient_stock_items, platform, chat_id)
         if valid_items is None:
@@ -955,9 +1023,40 @@ async def execute_order_confirmation(
 
         delivery_date, raw_text = draft.get("delivery_date"), draft.get("raw_text", "")
         total_amount = round(sum(it.total_sum for it in valid_items), 2)
+        is_test_env = (settings.APP_ENV or "").lower().strip() == "test"
+        cancel_key = f"cancel_submit:{session_id}:{draft_id}"
 
         try:
-            order_record = await db.save_order(
+            from app.core.dates import resolve_delivery_date as _resolve_dt
+
+            resolved_dt = _resolve_dt(delivery_date)
+            clean_cp = str(client_1c_id or session_id).strip()[:128]
+            items_1c_pre = [
+                {
+                    "sku_id": it.sku_id or "SKU-000",
+                    "name": it.catalog_name or it.raw_name,
+                    "qty": it.final_quantity,
+                    "unit": it.base_unit,
+                    "price": it.price,
+                }
+                for it in valid_items
+            ]
+            fp = f"sess-{session_id}:{resolved_dt}:{[(i['sku_id'], i['qty']) for i in items_1c_pre]}"
+            pre_idem = f"order-{hashlib.sha256(fp.encode()).hexdigest()[:16]}"
+            outbox_init_payload = {
+                "session_id": session_id,
+                "client_id": clean_cp,
+                "items": items_1c_pre,
+                "delivery_date": resolved_dt,
+                "total_amount": total_amount,
+                "raw_text": raw_text,
+                "completed_docs": [],
+                "idempotency_key": pre_idem,
+                "platform": platform,
+                "chat_id": chat_id,
+            }
+            dests: tuple[str, ...] = ("1C", "BITRIX24") if settings.BITRIX_WEBHOOK_URL else ("1C",)
+            order_record, outbox_entries = await db.save_order_with_outbox(
                 session_id=session_id,
                 platform=platform,
                 platform_user_id=platform_user_id,
@@ -966,10 +1065,62 @@ async def execute_order_confirmation(
                 items_data=[it.model_dump() for it in valid_items],
                 total_amount=total_amount,
                 status="Отправка в учетные системы",
+                outbox_payload=outbox_init_payload,
+                destinations=dests,
                 document_number_1c=None,
             )
 
-            result = await integrations_service.send_order(
+            if not is_test_env:
+                await redis_client.clear_order_draft(cancel_key)
+                wait_plain = (
+                    "⏳ Отправляю заказ в 1С и Битрикс24 (до 60 сек)...\n"
+                    "Нажмите «Отменить отправку», если передумали."
+                )
+                wait_html = (
+                    f"{tg_emoji('⏳', '5386367538735104399')} <b>Отправляю заказ в 1С и Битрикс24 (до 60 сек)...</b>\n"
+                    "Одновременно формирую для вас PDF-фактуру. Если нужно прервать — нажмите кнопку ниже."
+                )
+                await dispatcher.send(
+                    OutboundMessage(
+                        platform=platform,
+                        chat_id=chat_id,
+                        text=fmt_msg(platform, wait_plain, wait_html),
+                        buttons=[[OutboundButton(text="❌ Отменить отправку (60с)", payload=f"copilot:cancel_submit:{draft_id}")]],
+                    )
+                )
+                if platform == "telegram" and getattr(dispatcher, "last_tg_message_id", None):
+                    from app.core.concurrency import spawn_background_task
+
+                    spawn_background_task(
+                        _run_cancel_countdown_tg(
+                            session_id=session_id,
+                            draft_id=draft_id,
+                            chat_id=chat_id,
+                            message_id=int(dispatcher.last_tg_message_id),
+                            base_html=wait_html,
+                            seconds=60,
+                        )
+                    )
+                try:
+                    pdf_bytes = await asyncio.to_thread(
+                        generate_invoice_pdf,
+                        valid_items,
+                        doc_number=f"DRAFT-{order_record.id}",
+                        total_amount=total_amount,
+                        delivery_date=delivery_date,
+                        client_label=client_1c_id or f"{platform}:{platform_user_id}",
+                    )
+                    await dispatcher.send_document(
+                        platform=platform,
+                        chat_id=chat_id,
+                        file_bytes=pdf_bytes,
+                        filename=f"invoice_{order_record.id}.pdf",
+                        caption=f"📄 Предварительная счет-фактура по заказу №{order_record.id} на сумму {total_amount:,.2f} ₽",
+                    )
+                except Exception as pdf_err:
+                    logger.warning("Ошибка генерации/отправки PDF-фактуры: %s", sanitize_error_msg(pdf_err))
+
+            send_coro = integrations_service.send_order(
                 session_id=session_id,
                 valid_items=valid_items,
                 delivery_date=delivery_date,
@@ -978,7 +1129,54 @@ async def execute_order_confirmation(
                 platform=platform,
                 chat_id=chat_id,
                 counterparty_1c_id=client_1c_id,
+                precreated_outbox=outbox_entries,
             )
+
+            if is_test_env:
+                result = await send_coro
+            else:
+                send_task = asyncio.create_task(send_coro)
+                cancelled_by_user = False
+                while not send_task.done():
+                    try:
+                        await asyncio.wait_for(asyncio.shield(send_task), timeout=1.0)
+                        break
+                    except asyncio.TimeoutError:
+                        cancel_flag = await redis_client.get_order_draft(cancel_key)
+                        if cancel_flag and cancel_flag.get("cancelled"):
+                            cancelled_by_user = True
+                            send_task.cancel()
+                            try:
+                                await send_task
+                            except (asyncio.CancelledError, Exception):
+                                pass
+                            break
+
+                if cancelled_by_user:
+                    await redis_client.clear_order_draft(cancel_key)
+                    for ob in outbox_entries:
+                        await db.mark_outbox_success(ob.id, lease_token=getattr(ob, "lease_token", None))
+                    draft["status"] = "DRAFT"
+                    await redis_client.set_order_draft(session_id, draft)
+                    try:
+                        await db.update_order_doc_number(order_record.id, f"CANCEL-{order_record.id}", "Отменено пользователем")
+                    except Exception:
+                        pass
+                    await dispatcher.send(
+                        OutboundMessage(
+                            platform=platform,
+                            chat_id=chat_id,
+                            text=fmt_msg(
+                                platform,
+                                "❌ Отправка заказа отменена. Корзина сохранена — можете изменить или подтвердить снова.",
+                                "❌ <b>Отправка заказа отменена.</b>\nКорзина сохранена — вы можете отредактировать её или подтвердить снова.",
+                            ),
+                            buttons=get_default_buttons(all_items),
+                        )
+                    )
+                    return
+
+                result = await send_task
         except Exception:
             draft["status"] = "DRAFT"
             try:
@@ -996,24 +1194,53 @@ async def execute_order_confirmation(
         if not latest_draft or not latest_draft.get("draft_id") or latest_draft.get("draft_id") == draft_id:
             await redis_client.clear_order_draft(session_id)
 
-        status_icon = "📦" if result.is_outbox else "✅"
-        plain_state = "Заказ отправлен в 1С" if not result.is_outbox else "Заказ сохранен (буфер 1С)"
-        plain_reply = (
-            f"{status_icon} {plain_state}\n\n"
-            f"📄 Номер документа: {result.document_number}\n"
-            f"💰 Сумма: {total_amount:,.2f} ₽\n"
-            f"📅 Дата доставки: {delivery_date or 'По регламенту'}\n\n"
-            "Для нового заказа пришлите текст или голосовое."
-        )
-        html_reply = (
-            f"{status_icon} <b>{html.escape(result.state)}</b>\n\n"
-            f"📄 <b>Номер документа:</b> <code>{html.escape(result.document_number)}</code>\n"
-            f"💰 <b>Сумма:</b> {total_amount:,.2f} ₽\n"
-            f"📅 <b>Дата доставки:</b> {html.escape(delivery_date or 'По регламенту')}\n\n"
-            "<i>Чтобы сделать новый заказ, просто пришлите текст или голосовое сообщение.</i>"
-        )
+        delivery_label = delivery_date or "по графику поставок"
+        pending_icon = tg_emoji("⏳", settings.TELEGRAM_EMOJI_PENDING_ID)
+        amount_icon = tg_emoji("💰", settings.TELEGRAM_EMOJI_AMOUNT_ID)
+        delivery_icon = tg_emoji("📅", settings.TELEGRAM_EMOJI_DELIVERY_ID)
+        success_icon = tg_emoji("✅", settings.TELEGRAM_EMOJI_SUCCESS_ID)
+
+        if result.is_outbox:
+            plain_reply = (
+                f"⏳ Заказ {result.document_number} принят и ожидает подтверждения\n\n"
+                f"Сумма: {total_amount:,.2f} ₽\n"
+                f"Доставка: {delivery_label}\n\n"
+                "Мы уже передаём заявку в систему. Как только она будет проведена, статус обновится в разделе «Мои заказы»."
+            )
+            html_reply = (
+                f"{pending_icon} <b>Заказ <code>{html.escape(result.document_number)}</code> принят и ожидает подтверждения</b>\n\n"
+                f"{amount_icon} <b>Сумма:</b> {total_amount:,.2f} ₽\n"
+                f"{delivery_icon} <b>Доставка:</b> {html.escape(delivery_label)}\n\n"
+                "<i>Мы уже передаём заявку в систему. Как только она будет проведена, статус обновится в разделе «Мои заказы».</i>"
+            )
+        else:
+            plain_reply = (
+                f"✅ Заказ отправлен в 1С\n\n"
+                f"📄 Номер документа: {result.document_number}\n"
+                f"💰 Сумма: {total_amount:,.2f} ₽\n"
+                f"📅 Дата доставки: {delivery_label}\n\n"
+                "Для нового заказа пришлите текст или голосовое."
+            )
+            html_reply = (
+                f"{success_icon} <b>{html.escape(result.state)}</b>\n\n"
+                f"📄 <b>Номер документа:</b> <code>{html.escape(result.document_number)}</code>\n"
+                f"{amount_icon} <b>Сумма:</b> {total_amount:,.2f} ₽\n"
+                f"{delivery_icon} <b>Дата доставки:</b> {html.escape(delivery_label)}\n\n"
+                "<i>Чтобы сделать новый заказ, просто пришлите текст или голосовое сообщение.</i>"
+            )
         await dispatcher.send(
-            OutboundMessage(platform=platform, chat_id=chat_id, text=fmt_msg(platform, plain_reply, html_reply))
+            OutboundMessage(
+                platform=platform,
+                chat_id=chat_id,
+                text=fmt_msg(platform, plain_reply, html_reply),
+                parse_mode="HTML",
+                buttons=[
+                    [
+                        OutboundButton(text="📝 Новый заказ", payload="copilot:new_order"),
+                        OutboundButton(text="📋 Мои заказы", payload="copilot:my_orders"),
+                    ]
+                ],
+            )
         )
     finally:
         await redis_client.release_lock(session_id, lock_token=lock_token)
@@ -1173,7 +1400,36 @@ async def _handle_action_callback(
     pack_rounder: Callable[..., Awaitable[bool]],
 ) -> bool:
     """Обрабатывает кнопки/команды действий. Возвращает True, если обработка завершена."""
-    if action == "copilot:confirm":
+    if action == "copilot:confirm" or action.startswith("copilot:confirm:"):
+        if action.startswith("copilot:confirm:"):
+            parts = action.split(":")
+            if len(parts) == 4 and parts[3].isdigit():
+                expected_prefix, expected_rev = parts[2], int(parts[3])
+                draft = await redis_client.get_order_draft(session_id)
+                cur_draft_id = str((draft or {}).get("draft_id") or "")
+                cur_rev = int((draft or {}).get("revision") or 1)
+                if not draft or not draft.get("matched_items") or not cur_draft_id.startswith(expected_prefix) or cur_rev != expected_rev:
+                    if draft and draft.get("matched_items"):
+                        await save_and_send_card(
+                            session_id,
+                            platform,
+                            chat_id,
+                            draft,
+                            prefix=fmt_msg(
+                                platform,
+                                "⚠️ Корзина изменилась, эта кнопка устарела. Проверьте актуальный состав и подтвердите снова.\n\n",
+                                "⚠️ <b>Корзина изменилась, эта кнопка устарела.</b> Проверьте актуальный состав и подтвердите снова.\n\n",
+                            ),
+                        )
+                    else:
+                        await dispatcher.send(
+                            OutboundMessage(
+                                platform=platform,
+                                chat_id=chat_id,
+                                text="⚠️ <b>Корзина пуста или устарела.</b> Отправьте состав заказа заново.",
+                            )
+                        )
+                    return True
         await order_confirmer(session_id, platform, chat_id, platform_user_id)
         return True
 
@@ -1191,6 +1447,28 @@ async def _handle_action_callback(
 
     if action == "copilot:predict":
         await handle_predict_command(session_id, platform, chat_id, platform_user_id)
+        return True
+
+    if action == "copilot:my_orders":
+        await handle_my_orders_command(session_id, platform, chat_id, platform_user_id)
+        return True
+
+    if action == "copilot:sync":
+        await _handle_sync_command(platform, chat_id, platform_user_id)
+        return True
+
+    if action == "copilot:new_order":
+        plain_tip = (
+            "📝 Чтобы составить заказ, просто напишите список товаров текстом или запишите голосовое сообщение (ГС).\n\n"
+            "Например: «На завтра: 2 кг томатов, 3 кг огурцов и 5 кг картофеля»"
+        )
+        html_tip = (
+            "📝 <b>Чтобы составить заказ</b>, просто напишите список товаров <b>текстом</b> или запишите <b>голосовое сообщение (ГС)</b>.\n\n"
+            "<i>Например: «На завтра: 2 кг томатов, 3 кг огурцов и 5 кг картофеля»</i>"
+        )
+        await dispatcher.send(
+            OutboundMessage(platform=platform, chat_id=chat_id, text=fmt_msg(platform, plain_tip, html_tip))
+        )
         return True
 
     if action.startswith("copilot:del:"):
@@ -1250,33 +1528,113 @@ async def _handle_action_callback(
     return False
 
 
+def _resolve_tg_webapp_url() -> Optional[str]:
+    """Возвращает HTTPS URL Telegram Mini App, если задан TELEGRAM_WEBAPP_URL или HTTPS TELEGRAM_WEBHOOK_URL."""
+    explicit = (getattr(settings, "TELEGRAM_WEBAPP_URL", "") or "").strip()
+    if explicit.startswith("https://"):
+        return explicit
+    hook = (settings.TELEGRAM_WEBHOOK_URL or "").strip()
+    if hook.startswith("https://"):
+        parsed = urllib.parse.urlparse(hook)
+        if parsed.scheme == "https" and parsed.netloc:
+            return f"https://{parsed.netloc}/webapp"
+    return None
+
+
+async def handle_my_orders_command(
+    session_id: str,
+    platform: str,
+    chat_id: str,
+    platform_user_id: str,
+) -> None:
+    """Показывает последние заказы пользователя."""
+    allowed_ids = await _resolve_group_history_scope(session_id, platform, platform_user_id)
+    orders = await db.get_user_orders_summary(session_id, limit=6, allowed_user_ids=allowed_ids)
+    if not orders:
+        plain_empty = "📋 У вас пока нет оформленных заказов.\n\nЧтобы составить первый заказ, напишите сообщение или запишите голосовое (ГС)."
+        html_empty = "📋 <b>У вас пока нет оформленных заказов.</b>\n\n<i>Чтобы составить первый заказ, просто напишите текст или запишите голосовое (ГС).</i>"
+        await dispatcher.send(
+            OutboundMessage(
+                platform=platform,
+                chat_id=chat_id,
+                text=fmt_msg(platform, plain_empty, html_empty),
+                buttons=[[OutboundButton(text="📝 Начать заказ", payload="copilot:new_order")]],
+            )
+        )
+        return
+
+    plain_lines = ["📋 Ваши последние заказы:\n"]
+    html_lines = ["📋 <b>Ваши последние заказы:</b>\n"]
+    for idx, ord_item in enumerate(orders, start=1):
+        dt = f" ({ord_item['created_at']})" if ord_item.get("created_at") else ""
+        plain_lines.append(
+            f"{idx}. № {ord_item['doc']}{dt} — {ord_item['total_amount']:,.2f} ₽\n"
+            f"   Статус: {ord_item['status']} | Доставка: {ord_item['delivery_date']}"
+        )
+        html_lines.append(
+            f"<b>{idx}.</b> <code>{html.escape(str(ord_item['doc']))}</code>{html.escape(dt)} — <b>{ord_item['total_amount']:,.2f} ₽</b>\n"
+            f"   └ {html.escape(str(ord_item['status']))} | 📅 {html.escape(str(ord_item['delivery_date']))}"
+        )
+
+    await dispatcher.send(
+        OutboundMessage(
+            platform=platform,
+            chat_id=chat_id,
+            text=fmt_msg(platform, "\n".join(plain_lines), "\n".join(html_lines)),
+            buttons=[
+                [
+                    OutboundButton(text="📝 Новый заказ", payload="copilot:new_order"),
+                    OutboundButton(text="✨ Идеальный заказ", payload="copilot:predict"),
+                ]
+            ],
+        )
+    )
+
+
 async def _handle_start_command(platform: str, chat_id: str) -> None:
     plain_welcome = (
         "👨‍🍳 B2B HoReCa Order Co-Pilot\n\n"
-        "Принимаю заказы ресторанов в свободной форме текстом или голосовыми.\n\n"
+        "Чтобы начать составление заказа, просто напишите список товаров текстом или запишите голосовое сообщение (ГС).\n\n"
         "Примеры:\n"
-        "• «На завтра: 2 коробки черри, 5 кг огурцов и ящик сливок 33%»\n"
-        "• Нажмите «✨ Идеальный заказ» для быстрой закупки по статистике.\n\n"
+        "• «На завтра: 2 кг томатов, 5 кг огурцов и 3 кг картошки»\n"
+        "• Или выберите действие кнопками ниже.\n\n"
         "Команды:\n"
         "• /sync — Синхронизация каталога\n"
-        "• /predict — Собрать идеальный заказ"
+        "• /predict — Собрать идеальный заказ\n"
+        "• /orders — Мои заказы"
     )
     html_welcome = (
-        "👨‍🍳 <b>B2B HoReCa Order Co-Pilot</b>\n\n"
-        "Я принимаю заказы ресторанов в свободной форме <b>текстом</b> или <b>голосовыми</b> сообщениями.\n\n"
+        f"{tg_emoji('👨‍🍳', '5386367538735104399')} <b>B2B HoReCa Order Co-Pilot</b>\n\n"
+        "Чтобы начать составление заказа, просто <b>напишите сообщение текстом</b> или <b>запишите голосовое (ГС)</b>.\n\n"
         "<b>Примеры:</b>\n"
-        "• <i>«На завтра: 2 коробки черри, 5 кг огурцов бакинских и ящик сливок 33%»</i>\n"
-        "• Нажмите <b>«✨ Идеальный заказ»</b> для быстрой закупки по вашей статистике.\n\n"
-        "<b>Команды:</b>\n"
-        "• <code>/sync</code> — Принудительная синхронизация с Битрикс24\n"
-        "• <code>/predict</code> — Сформировать идеальный заказ"
+        "• <i>«На завтра: 2 кг томатов, 5 кг огурцов и 3 кг картофеля»</i>\n"
+        "• Или выберите нужное действие кнопками ниже.\n\n"
+        "<b>Команды (нажмите, чтобы сразу отправить):</b>\n"
+        "• /sync — Синхронизация каталога с Битрикс24\n"
+        "• /predict — Сформировать идеальный заказ\n"
+        "• /orders — Мои заказы"
     )
+    buttons: list[list[OutboundButton]] = []
+    if platform == "telegram":
+        if webapp_url := _resolve_tg_webapp_url():
+            buttons.append([OutboundButton(text="📱 Открыть приложение", web_app_url=webapp_url)])
+    buttons.extend([
+        [
+            OutboundButton(text="📝 Начать заказ", payload="copilot:new_order"),
+            OutboundButton(text="📋 Мои заказы", payload="copilot:my_orders"),
+        ],
+        [
+            OutboundButton(text="✨ Идеальный заказ", payload="copilot:predict"),
+            OutboundButton(text="🔄 Синхронизация", payload="copilot:sync"),
+        ],
+    ])
+
     await dispatcher.send(
         OutboundMessage(
             platform=platform,
             chat_id=chat_id,
             text=fmt_msg(platform, plain_welcome, html_welcome),
-            buttons=[[OutboundButton(text="✨ Идеальный заказ", payload="copilot:predict")]],
+            buttons=buttons,
         )
     )
 
@@ -1405,6 +1763,20 @@ async def _process_inbound_locked(
         if handled:
             return
 
+    has_voice_payload = bool(inbound.voice_bytes or inbound.voice_file_id or inbound.voice_url)
+    if has_voice_payload and (settings.APP_ENV or "").lower().strip() != "test":
+        await dispatcher.send(
+            OutboundMessage(
+                platform=platform,
+                chat_id=chat_id,
+                text=fmt_msg(
+                    platform,
+                    "🎙️ Распознаю голосовое сообщение, подождите...",
+                    "🎙️ <i>Распознаю голосовое сообщение, подождите...</i>",
+                ),
+            )
+        )
+
     voice_bytes = (
         inbound.voice_bytes
         or (await tg_file_downloader(inbound.voice_file_id) if inbound.voice_file_id else None)
@@ -1471,6 +1843,9 @@ async def _process_inbound_locked(
     if order_text in ("/predict", "predict", "✨ Собрать идеальный заказ"):
         await handle_predict_command(session_id, platform, chat_id, inbound.platform_user_id)
         return
+    if order_text.lower() in ("/orders", "orders", "мои заказы", "📋 мои заказы"):
+        await handle_my_orders_command(session_id, platform, chat_id, inbound.platform_user_id)
+        return
 
     draft = await redis_client.get_order_draft(session_id)
     if _is_draft_confirming(draft):
@@ -1514,6 +1889,7 @@ async def _process_inbound_locked(
 
     new_draft = {
         "draft_id": (draft.get("draft_id") if is_appended and draft else None) or str(uuid.uuid4()),
+        "revision": (int(draft.get("revision") or 1) + 1) if is_appended and draft else 1,
         "status": "DRAFT",
         "raw_text": order_text,
         "delivery_date": eff_delivery_date,
@@ -1550,10 +1926,49 @@ async def process_inbound_core_impl(
     """Внутренняя логика обработки входящих сообщений."""
     session_id, platform, chat_id = inbound.session_id, inbound.platform, inbound.chat_id
 
+    raw_cb_fast = (inbound.callback_data or "").strip()
+    if raw_cb_fast.startswith("copilot:cancel_submit:"):
+        target_draft_id = raw_cb_fast.split("copilot:cancel_submit:", 1)[1].strip()[:64]
+        if target_draft_id:
+            await redis_client.set_order_draft(
+                f"cancel_submit:{session_id}:{target_draft_id}",
+                {"cancelled": True},
+                ttl=120,
+            )
+            cur_draft = await redis_client.get_order_draft(session_id)
+            if _is_draft_confirming(cur_draft):
+                await dispatcher.send(
+                    OutboundMessage(
+                        platform=platform,
+                        chat_id=chat_id,
+                        text=fmt_msg(
+                            platform,
+                            "⏳ Отменяю отправку заказа...",
+                            "⏳ <i>Отменяю отправку заказа...</i>",
+                        ),
+                    )
+                )
+            else:
+                cancelled_outbox = await db.cancel_pending_outbox_by_session(session_id)
+                msg_text = (
+                    fmt_msg(
+                        platform,
+                        "❌ Отправка заказа отменена. Заявка снята с очереди.",
+                        "❌ <b>Отправка заказа отменена.</b> Заявка снята с очереди.",
+                    )
+                    if cancelled_outbox
+                    else fmt_msg(
+                        platform,
+                        "ℹ️ Заказ уже обработан. Проверьте статус в разделе «Мои заказы».",
+                        "ℹ️ <i>Заказ уже обработан. Проверьте статус в разделе «Мои заказы».</i>",
+                    )
+                )
+                await dispatcher.send(OutboundMessage(platform=platform, chat_id=chat_id, text=msg_text))
+        return
+
     user_rl_key = f"{platform}:user:{inbound.platform_user_id}"
-    session_allowed = await redis_client.check_rate_limit(session_id, max_requests=settings.RATE_LIMIT_PER_MINUTE)
     user_allowed = await redis_client.check_rate_limit(user_rl_key, max_requests=settings.RATE_LIMIT_PER_MINUTE)
-    if not session_allowed or not user_allowed:
+    if not user_allowed:
         if not await is_duplicate_update_async(f"rl_warn:{user_rl_key}"):
             await dispatcher.send(
                 OutboundMessage(
@@ -1582,6 +1997,18 @@ async def process_inbound_core_impl(
                 )
             await dispatcher.send(OutboundMessage(platform=platform, chat_id=chat_id, text=msg))
             return
+
+    session_allowed = await redis_client.check_rate_limit(session_id, max_requests=settings.RATE_LIMIT_PER_MINUTE)
+    if not session_allowed:
+        if not await is_duplicate_update_async(f"rl_warn:{user_rl_key}"):
+            await dispatcher.send(
+                OutboundMessage(
+                    platform=platform,
+                    chat_id=chat_id,
+                    text="⏳ <b>Слишком много запросов.</b> Пожалуйста, подождите минуту перед следующим сообщением.",
+                )
+            )
+        return
 
     try:
         async with session_locks.session_context(session_id), _distributed_session_edit_lock(session_id):

@@ -18,7 +18,6 @@ if sys.stdout.encoding.lower() != "utf-8":
 
 import httpx
 from app.main import app as main_app
-from mock_server.main import app as mock_1c_app
 from app.core.config import settings
 from app.core.database import init_db, save_order
 from app.core.redis_client import redis_client
@@ -28,9 +27,10 @@ logging.basicConfig(level=logging.INFO)
 
 
 @pytest.mark.asyncio
-async def test_apis():
-    # Устанавливаем тестовое окружение
-    settings.APP_ENV = "test"
+async def test_apis(monkeypatch):
+    # Устанавливаем тестовое окружение и гостевой сценарий для вебхук-интеграции
+    monkeypatch.setattr(settings, "APP_ENV", "test")
+    monkeypatch.setattr(settings, "REQUIRE_CLIENT_AUTH", False)
     await init_db()
     await redis_client.connect()
 
@@ -43,40 +43,12 @@ async def test_apis():
         {"sku_id": "B24-5", "name": "Помидоры черри", "base_unit": "кг", "price": 280.0, "stock_quantity": 150.0, "aliases": ["помидоры черри", "помидоры", "томаты"]},
     ])
 
-    print("=== ТЕСТИРОВАНИЕ MOCK 1C СЕРВЕРА ===")
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=mock_1c_app), base_url="http://test") as client:
-        # Тест создания заказа в 1С с поддержкой идемпотентности
-        order_payload = {
-            "client_id": "telegram:12345",
-            "delivery_date": "Завтра к 10:00",
-            "idempotency_key": "test-key-001",
-            "items": [
-                {"sku_id": "B24-5", "qty": 10.0, "unit": "кг", "price": 160.0, "name": "Яблоки Гренни Смит"}
-            ]
-        }
-        res_create = await client.post("/api/v1/mock-1c/orders", json=order_payload)
-        assert res_create.status_code == 201, f"Expected 201, got {res_create.status_code}"
-        data_create = res_create.json()
-        assert "ЗК-" in data_create["document_number"]
-        print(f"✓ 1C заказ создан: {data_create}")
-
-        # Проверка идемпотентности: повторный запрос возвращает тот же документ
-        res_repeat = await client.post("/api/v1/mock-1c/orders", json=order_payload)
-        assert res_repeat.status_code == 201
-        assert res_repeat.json()["document_number"] == data_create["document_number"]
-        print("✓ Идемпотентность в Mock 1C подтверждена!")
-
-        # Тест HTML-витрины для жюри
-        res_html = await client.get("/orders")
-        assert res_html.status_code == 200
-        assert "Журнал заказов покупателей" in res_html.text
-        assert "ЗК-" in res_html.text
-        print("✓ HTML витрина 1C сгенерирована успешно!")
-
     print("\n=== ТЕСТИРОВАНИЕ FASTAPI GATEWAY И WEBHOOKS ===")
+    if not settings.WEBHOOK_SECRET or len(settings.WEBHOOK_SECRET) < 16:
+        settings.WEBHOOK_SECRET = "test_webhook_secret_key_2026_enterprise"
     auth_headers = {
         "X-Webhook-Secret": settings.WEBHOOK_SECRET,
-        "X-Telegram-Bot-Api-Secret-Token": settings.WEBHOOK_SECRET,
+        "X-Telegram-Bot-Api-Secret-Token": settings.TELEGRAM_WEBHOOK_SECRET or settings.WEBHOOK_SECRET,
     }
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main_app), base_url="http://test") as client:
