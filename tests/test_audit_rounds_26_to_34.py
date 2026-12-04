@@ -21,7 +21,6 @@ from app.api.gateway import (
     spawn_background_task,
     wait_pending_inbound_tasks,
     vk_webhook,
-    viber_webhook,
     try_handle_cart_edit,
     process_inbound_core,
     execute_order_confirmation,
@@ -42,16 +41,15 @@ from app.services.schemas import CatalogSKU, InboundMessage, MatchStatus, Matche
 
 
 # =========================================================================
-# РАУНД 26: Обход WEBHOOK_SECRET через публичные заглушки VK_SECRET_KEY и VIBER_AUTH_TOKEN
+# РАУНД 26: Обход WEBHOOK_SECRET через публичную заглушку VK_SECRET_KEY
 # =========================================================================
 @pytest.mark.asyncio
-async def test_round26_vk_and_viber_insecure_default_secret_rejected():
+async def test_round26_vk_insecure_default_secret_rejected():
     """Проверка запрета использования дефолтных плейсхолдеров и коротких секретов в production."""
     # 1. Проверка функции _is_valid_channel_secret
     assert not _is_valid_channel_secret("")
     assert not _is_valid_channel_secret("   ")
     assert not _is_valid_channel_secret("your_vk_secret")
-    assert not _is_valid_channel_secret("your_viber_auth_token")
     assert not _is_valid_channel_secret("your_vk_group_token")
     assert not _is_valid_channel_secret("changeme")
     assert not _is_valid_channel_secret("secret")
@@ -69,16 +67,6 @@ async def test_round26_vk_and_viber_insecure_default_secret_rejected():
             await vk_webhook(req_vk)
         assert exc_info.value.status_code == 500
         assert "Insecure VK_SECRET_KEY" in exc_info.value.detail
-
-    # 3. Проверка вебхука Viber с дефолтной заглушкой в production
-    req_viber = MagicMock()
-    req_viber.body = AsyncMock(return_value=b'{"event":"message"}')
-    with patch.object(settings, "APP_ENV", "production"), \
-         patch.object(settings, "VIBER_AUTH_TOKEN", "your_viber_auth_token"):
-        with pytest.raises(HTTPException) as exc_info:
-            await viber_webhook(req_viber, x_viber_content_signature="some_sig")
-        assert exc_info.value.status_code == 500
-        assert "Insecure VIBER_AUTH_TOKEN" in exc_info.value.detail
 
 
 # =========================================================================

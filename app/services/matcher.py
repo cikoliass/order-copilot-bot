@@ -4,12 +4,33 @@ import math
 import re
 import time
 from typing import Any, Optional
+from weakref import WeakKeyDictionary
 from rapidfuzz import fuzz
 from app.core.config import settings
 from app.core.redis_client import redis_client
-from app.services.schemas import CatalogSKU, MatchStatus, MatchedItem, RawItem
+from app.core.security import sanitize_error_msg
+from app.services.schemas import (
+    DEFAULT_STOCK_QUANTITY,
+    MAX_ORDER_QUANTITY,
+    MIN_ORDER_QUANTITY,
+    CatalogSKU,
+    MatchStatus,
+    MatchedItem,
+    RawItem,
+    compute_pack_rounding,
+)
 
 logger = logging.getLogger(__name__)
+
+MIN_MATCH_CONFIDENCE = 0.65
+FUZZY_EARLY_STOP_SCORE = 98.0
+ANALOG_MIN_SCORE = 55.0
+ANALOG_FIRST_WORD_BONUS = 10.0
+ANALOG_MIN_WORD_LEN = 3
+DEFAULT_SYNC_TTL_SECONDS = 3600.0
+
+_NON_WORD_RE = re.compile(r"[^\w]")
+_WORD_RE = re.compile(r"\w+")
 
 # Словарь нормализации тары и единиц измерения
 UNIT_ALIASES: dict[str, str] = {
@@ -36,20 +57,37 @@ PHYSICAL_CONVERSIONS: dict[tuple[str, str], float] = {
     ("л", "мл"): 1000.0,
 }
 
+_matcher_bg_tasks: set[asyncio.Task[Any]] = set()
+
 
 def normalize_unit(unit: str) -> str:
-    cleaned = re.sub(r"[^\w]", "", unit.lower().strip())
+    cleaned = _NON_WORD_RE.sub("", unit.lower().strip())
     return UNIT_ALIASES.get(cleaned, cleaned)
 
 
-_matcher_bg_tasks: set[asyncio.Task] = set()
-
-
-def _spawn_matcher_task(coro) -> asyncio.Task:
+def _spawn_matcher_task(coro: Any) -> asyncio.Task[Any]:
     task = asyncio.create_task(coro)
     _matcher_bg_tasks.add(task)
     task.add_done_callback(_matcher_bg_tasks.discard)
     return task
+
+
+def _calc_fuzzy_score_tokens(
+    query_lower: str,
+    q_tokens: frozenset[str],
+    cand_lower: str,
+    c_tokens: frozenset[str],
+) -> float:
+    if not q_tokens or not c_tokens:
+        return 0.0
+
+    score_sort = float(fuzz.token_sort_ratio(query_lower, cand_lower))
+    score_set = float(fuzz.token_set_ratio(query_lower, cand_lower))
+
+    overlap_count = len(q_tokens & c_tokens)
+    q_coverage = overlap_count / len(q_tokens)
+    effective_set_score = score_set * q_coverage if q_coverage < 1.0 else score_set * 0.95
+    return max(score_sort, effective_set_score)
 
 
 class CatalogMatcher:
@@ -58,14 +96,86 @@ class CatalogMatcher:
     Все товары хранятся в оперативной памяти и загружаются напрямую из CRM Битрикс24.
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.catalog: list[CatalogSKU] = []
+        self._indexed_catalog: Optional[list[CatalogSKU]] = None
+        self._indexed_len: int = -1
+        self._sku_index: dict[str, CatalogSKU] = {}
         self._exact_alias_index: dict[str, CatalogSKU] = {}
         self._ambiguous_aliases: set[str] = set()
+        self._fuzzy_entries: list[tuple[CatalogSKU, tuple[tuple[str, frozenset[str]], ...]]] = []
+        self._rates_cache: dict[str, dict[str, float]] = {}
         self._stop_list: set[str] = set()
         self._stock_overrides: dict[str, float] = {}
         self._last_sync_time: float = 0.0
-        self.SYNC_TTL_SECONDS: float = 3600.0
+        self.SYNC_TTL_SECONDS: float = DEFAULT_SYNC_TTL_SECONDS
+        self._last_redis_state_sync: float = 0.0
+        self.STOCK_SYNC_TTL_SECONDS: float = 2.5
+        self._redis_sync_in_flight: bool = False
+        self._sync_locks: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
+
+    def _ensure_indexes(self) -> None:
+        """Синхронизирует внутренние индексы при прямой подмене или изменении self.catalog."""
+        if self._indexed_catalog is self.catalog and self._indexed_len == len(self.catalog):
+            return
+        sku_idx, exact_idx, ambiguous, fuzzy_entries, rates_cache = self._build_indexes(self.catalog)
+        self._sku_index = sku_idx
+        self._exact_alias_index = exact_idx
+        self._ambiguous_aliases = ambiguous
+        self._fuzzy_entries = fuzzy_entries
+        self._rates_cache = rates_cache
+        self._indexed_catalog = self.catalog
+        self._indexed_len = len(self.catalog)
+
+    @staticmethod
+    def _build_indexes(
+        items: list[CatalogSKU],
+    ) -> tuple[
+        dict[str, CatalogSKU],
+        dict[str, CatalogSKU],
+        set[str],
+        list[tuple[CatalogSKU, tuple[tuple[str, frozenset[str]], ...]]],
+        dict[str, dict[str, float]],
+    ]:
+        sku_index: dict[str, CatalogSKU] = {}
+        exact_index: dict[str, CatalogSKU] = {}
+        ambiguous: set[str] = set()
+        fuzzy_entries: list[tuple[CatalogSKU, tuple[tuple[str, frozenset[str]], ...]]] = []
+        rates_cache: dict[str, dict[str, float]] = {}
+
+        for sku in items:
+            sku_index[sku.sku_id] = sku
+            rates_cache[sku.sku_id] = {normalize_unit(k): float(v) for k, v in sku.conversion_rates.items()}
+
+            norm_name = sku.name.lower().strip()
+            if norm_name in exact_index and exact_index[norm_name].sku_id != sku.sku_id:
+                ambiguous.add(norm_name)
+            else:
+                exact_index[norm_name] = sku
+
+            cand_strings = [norm_name]
+            for alias in sku.aliases:
+                norm_alias = alias.lower().strip()
+                if not norm_alias:
+                    continue
+                cand_strings.append(norm_alias)
+                if norm_alias in exact_index and exact_index[norm_alias].sku_id != sku.sku_id:
+                    ambiguous.add(norm_alias)
+                else:
+                    exact_index[norm_alias] = sku
+
+            token_tuples = tuple((c, frozenset(_WORD_RE.findall(c))) for c in cand_strings)
+            fuzzy_entries.append((sku, token_tuples))
+
+        for amb in ambiguous:
+            exact_index.pop(amb, None)
+
+        return sku_index, exact_index, ambiguous, fuzzy_entries, rates_cache
+
+    def get_sku_by_id(self, sku_id: str) -> Optional[CatalogSKU]:
+        """Поиск SKU по идентификатору за O(1)."""
+        self._ensure_indexes()
+        return self._sku_index.get(sku_id)
 
     def is_stale(self) -> bool:
         """Проверяет устаревание кэша каталога в RAM для предотвращения рассинхрона цен."""
@@ -77,51 +187,86 @@ class CatalogMatcher:
         """Восстановление стоп-листа и остатков из Redis при рестарте."""
         try:
             persisted_stop = await redis_client.get_stop_list()
-            self._stop_list.update(persisted_stop)
+            self._stop_list = set(persisted_stop)
             persisted_stocks = await redis_client.get_stock_overrides()
-            self._stock_overrides.update(persisted_stocks)
-            logger.info("Восстановлено из Redis: стоп-лист %d шт., остатки %d шт.", len(self._stop_list), len(self._stock_overrides))
+            self._stock_overrides = dict(persisted_stocks)
+            self._last_redis_state_sync = time.time()
+            logger.info(
+                "Восстановлено из Redis: стоп-лист %d шт., остатки %d шт.",
+                len(self._stop_list),
+                len(self._stock_overrides),
+            )
         except Exception as exc:
-            logger.warning("Не удалось восстановить состояние стоп-листа из Redis: %s", exc)
+            logger.warning("Не удалось восстановить состояние стоп-листа из Redis: %s", sanitize_error_msg(exc))
+
+    async def sync_state_from_redis_if_stale(self) -> None:
+        """Легкая периодическая синхронизация стоп-листа и остатков из Redis для мультиворкерного режима."""
+        if getattr(redis_client, "_redis", None) is None:
+            return
+        now = time.time()
+        if (now - self._last_redis_state_sync) <= self.STOCK_SYNC_TTL_SECONDS or self._redis_sync_in_flight:
+            return
+        self._redis_sync_in_flight = True
+        try:
+            persisted_stop = await redis_client.get_stop_list()
+            persisted_stocks = await redis_client.get_stock_overrides()
+            self._stop_list = set(persisted_stop)
+            self._stock_overrides = dict(persisted_stocks)
+            self._last_redis_state_sync = time.time()
+        except Exception as exc:
+            logger.warning("Не удалось синхронизировать стоп-лист из Redis: %s", sanitize_error_msg(exc))
+        finally:
+            self._redis_sync_in_flight = False
 
     def mark_out_of_stock(self, sku_id: str) -> None:
         """Помещает товар в оперативный стоп-лист (остаток = 0)."""
-        s = str(sku_id).strip()
-        self._stop_list.add(s)
+        clean_id = str(sku_id).strip()
+        self._stop_list.add(clean_id)
         try:
-            _spawn_matcher_task(redis_client.add_stop_list_item(s))
+            _spawn_matcher_task(redis_client.add_stop_list_item(clean_id))
         except RuntimeError:
             pass
 
-    def mark_in_stock(self, sku_id: str, quantity: float = 999.0) -> None:
+    def mark_in_stock(self, sku_id: str, quantity: float = DEFAULT_STOCK_QUANTITY) -> None:
         """Снимает товар со стоп-листа и обновляет остаток."""
-        s = str(sku_id).strip()
-        self._stop_list.discard(s)
-        self._stock_overrides[s] = quantity
+        clean_id = str(sku_id).strip()
+        self._stop_list.discard(clean_id)
+        self._stock_overrides[clean_id] = quantity
         try:
-            _spawn_matcher_task(redis_client.remove_stop_list_item(s))
-            _spawn_matcher_task(redis_client.set_stock_override(s, quantity))
+            _spawn_matcher_task(redis_client.remove_stop_list_item(clean_id))
+            _spawn_matcher_task(redis_client.set_stock_override(clean_id, quantity))
         except RuntimeError:
             pass
 
     def get_stock(self, sku: CatalogSKU) -> float:
         """Возвращает текущий остаток товара с учетом оперативного стоп-листа 1С."""
+        if (
+            getattr(redis_client, "_redis", None) is not None
+            and not self._redis_sync_in_flight
+            and (time.time() - self._last_redis_state_sync) > self.STOCK_SYNC_TTL_SECONDS
+        ):
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+            else:
+                _spawn_matcher_task(self.sync_state_from_redis_if_stale())
         if sku.sku_id in self._stop_list:
             return 0.0
         return self._stock_overrides.get(sku.sku_id, sku.stock_quantity)
 
     def find_best_analog(self, out_of_stock_sku: CatalogSKU, query: str = "") -> Optional[CatalogSKU]:
         """Ищет ближайший доступный на складе аналог (в той же категории/семействе товаров)."""
-        # 1. Проверяем заранее заданные аналоги
-        for a_id in out_of_stock_sku.analogs:
-            cand = next((s for s in self.catalog if s.sku_id == a_id), None)
+        self._ensure_indexes()
+        for analog_id in out_of_stock_sku.analogs:
+            cand = self._sku_index.get(analog_id)
             if cand and self.get_stock(cand) > 0:
                 return cand
 
-        # 2. Нечеткий поиск похожих позиций с ненулевым остатком
-        base_name = out_of_stock_sku.name.lower()
-        search_query = query.lower().strip() or base_name
-        words = [w for w in search_query.split() if len(w) >= 3]
+        search_query = query.lower().strip() or out_of_stock_sku.name.lower()
+        words = [w for w in search_query.split() if len(w) >= ANALOG_MIN_WORD_LEN]
+        first_word = words[0] if words else None
+        target_unit = normalize_unit(out_of_stock_sku.base_unit)
 
         best_cand: Optional[CatalogSKU] = None
         best_score = 0.0
@@ -131,22 +276,24 @@ class CatalogMatcher:
                 continue
             if self.get_stock(entry) <= 0:
                 continue
-            if normalize_unit(entry.base_unit) != normalize_unit(out_of_stock_sku.base_unit):
+            if normalize_unit(entry.base_unit) != target_unit:
                 continue
 
             cand_name = entry.name.lower()
-            score = max(
-                fuzz.token_set_ratio(search_query, cand_name),
-                fuzz.token_sort_ratio(search_query, cand_name),
+            score = float(
+                max(
+                    fuzz.token_set_ratio(search_query, cand_name),
+                    fuzz.token_sort_ratio(search_query, cand_name),
+                )
             )
-            if words and words[0] in cand_name:
-                score += 10.0
+            if first_word and first_word in cand_name:
+                score += ANALOG_FIRST_WORD_BONUS
 
             if score > best_score:
                 best_score = score
                 best_cand = entry
 
-        if best_cand and best_score >= 55.0:
+        if best_cand and best_score >= ANALOG_MIN_SCORE:
             return best_cand
         return None
 
@@ -159,65 +306,112 @@ class CatalogMatcher:
         new_catalog: list[CatalogSKU] = []
         if raw_items is not None:
             for it in raw_items:
+                if not isinstance(it, dict):
+                    continue
                 try:
-                    if isinstance(it, dict):
-                        new_catalog.append(CatalogSKU.from_raw(it))
-                except Exception as exc:
+                    new_catalog.append(CatalogSKU.from_raw(it))
+                except (ValueError, TypeError) as exc:
                     logger.warning("Пропущен некорректный элемент каталога: %s", exc)
 
-        # Построение быстрого индекса точных совпадений в локальных структурах (без блокировки читателей)
-        new_exact_index: dict[str, CatalogSKU] = {}
-        new_ambiguous: set[str] = set()
-
-        for sku in new_catalog:
-            norm_name = sku.name.lower().strip()
-            if norm_name in new_exact_index and new_exact_index[norm_name].sku_id != sku.sku_id:
-                new_ambiguous.add(norm_name)
-            else:
-                new_exact_index[norm_name] = sku
-
-            for alias in sku.aliases:
-                norm_a = alias.lower().strip()
-                if not norm_a:
-                    continue
-                if norm_a in new_exact_index and new_exact_index[norm_a].sku_id != sku.sku_id:
-                    new_ambiguous.add(norm_a)
-                else:
-                    new_exact_index[norm_a] = sku
-
-        # Удаляем коллизии из точного индекса
-        for amb in new_ambiguous:
-            new_exact_index.pop(amb, None)
+        sku_idx, exact_idx, ambiguous, fuzzy_entries, rates_cache = self._build_indexes(new_catalog)
 
         # Атомарная замена указателей (thread-safe swap)
         self.catalog = new_catalog
-        self._exact_alias_index = new_exact_index
-        self._ambiguous_aliases = new_ambiguous
+        self._sku_index = sku_idx
+        self._exact_alias_index = exact_idx
+        self._ambiguous_aliases = ambiguous
+        self._fuzzy_entries = fuzzy_entries
+        self._rates_cache = rates_cache
+        self._indexed_catalog = new_catalog
+        self._indexed_len = len(new_catalog)
         self._last_sync_time = time.time()
         logger.info("Каталог номенклатуры в памяти обновлен: %d товаров из Битрикс24", len(self.catalog))
 
     def _calc_fuzzy_score(self, query: str, cand: str) -> float:
         """Взвешенный скоринг с защитой от ложных совпадений одного слова."""
-        score_sort = float(fuzz.token_sort_ratio(query, cand))
-        score_set = float(fuzz.token_set_ratio(query, cand))
+        q_lower = query.lower()
+        c_lower = cand.lower()
+        return _calc_fuzzy_score_tokens(
+            q_lower,
+            frozenset(_WORD_RE.findall(q_lower)),
+            c_lower,
+            frozenset(_WORD_RE.findall(c_lower)),
+        )
 
-        q_tokens = set(re.findall(r"\w+", query.lower()))
-        c_tokens = set(re.findall(r"\w+", cand.lower()))
+    def _resolve_best_sku(self, query: str, target_sku_id: Optional[str]) -> tuple[Optional[CatalogSKU], float]:
+        if target_sku_id:
+            sku = self._sku_index.get(target_sku_id)
+            if sku:
+                return sku, 100.0
 
-        if not q_tokens or not c_tokens:
-            return 0.0
+        exact = self._exact_alias_index.get(query)
+        if exact:
+            return exact, 100.0
 
-        overlap = q_tokens.intersection(c_tokens)
-        q_coverage = len(overlap) / len(q_tokens)
+        q_tokens = frozenset(_WORD_RE.findall(query))
+        best_sku: Optional[CatalogSKU] = None
+        best_score = 0.0
 
-        # Если в запросе есть ключевые слова, которых нет в кандидате (например, «кокосовые»),
-        # token_set_ratio штрафуется пропорционально доле покрытия
-        if q_coverage < 1.0:
-            effective_set_score = score_set * q_coverage
-        else:
-            effective_set_score = score_set * 0.95
+        for entry, cand_tuples in self._fuzzy_entries:
+            for cand_lower, c_tokens in cand_tuples:
+                score = _calc_fuzzy_score_tokens(query, q_tokens, cand_lower, c_tokens)
+                if score > best_score:
+                    best_score = score
+                    best_sku = entry
+                    if best_score >= FUZZY_EARLY_STOP_SCORE:
+                        return best_sku, best_score
 
-        return max(score_sort, effective_set_score)
+        return best_sku, best_score
+
+    @staticmethod
+    def _convert_quantity_with_factor(
+        raw_qty: float,
+        factor: float,
+        base_unit: str,
+        success_hint: Optional[str],
+    ) -> tuple[float, bool, Optional[str]]:
+        calc_qty = round(raw_qty * factor, 3)
+        if calc_qty > MAX_ORDER_QUANTITY:
+            return (
+                MAX_ORDER_QUANTITY,
+                False,
+                f"превышен лимит 50 000 {base_unit} (запрошено {calc_qty:g})",
+            )
+        return max(MIN_ORDER_QUANTITY, calc_qty), True, success_hint
+
+    def _convert_unit_quantity(
+        self,
+        sku: CatalogSKU,
+        raw_qty: float,
+        norm_raw_unit: str,
+        base_unit: str,
+    ) -> tuple[float, bool, Optional[str]]:
+        rates = self._rates_cache.get(sku.sku_id)
+        if rates is None:
+            rates = {normalize_unit(k): float(v) for k, v in sku.conversion_rates.items()}
+
+        if norm_raw_unit in rates:
+            factor = rates[norm_raw_unit]
+            if factor <= 0 or math.isnan(factor) or math.isinf(factor):
+                return raw_qty, False, f"некорректный коэффициент тары «{norm_raw_unit}»"
+            hint = (
+                f"из {raw_qty:g} {norm_raw_unit} × {factor:g}"
+                if (norm_raw_unit != base_unit or factor != 1.0)
+                else None
+            )
+            return self._convert_quantity_with_factor(raw_qty, factor, base_unit, hint)
+
+        if (norm_raw_unit, base_unit) in PHYSICAL_CONVERSIONS:
+            factor = PHYSICAL_CONVERSIONS[(norm_raw_unit, base_unit)]
+            calc_qty = round(raw_qty * factor, 3)
+            hint = f"из {raw_qty:g} {norm_raw_unit} пересчитано в {max(MIN_ORDER_QUANTITY, calc_qty):g} {base_unit}"
+            return self._convert_quantity_with_factor(raw_qty, factor, base_unit, hint)
+
+        if norm_raw_unit == base_unit:
+            clamped_qty = max(MIN_ORDER_QUANTITY, min(MAX_ORDER_QUANTITY, round(raw_qty, 3)))
+            return clamped_qty, True, None
+
+        return raw_qty, False, f"неизвестная тара «{norm_raw_unit}», требуется уточнение"
 
     def _match_single_sync(self, raw_item: RawItem) -> MatchedItem:
         raw_name = raw_item.raw_name.strip()
@@ -225,10 +419,11 @@ class CatalogMatcher:
             raw_qty = float(raw_item.quantity)
             if raw_qty <= 0 or math.isnan(raw_qty) or math.isinf(raw_qty):
                 raw_qty = 1.0
-            elif raw_qty > 50000.0:
-                raw_qty = 50000.0
+            elif raw_qty > MAX_ORDER_QUANTITY:
+                raw_qty = MAX_ORDER_QUANTITY
         except (ValueError, TypeError):
             raw_qty = 1.0
+
         norm_raw_unit = normalize_unit(raw_item.unit)
         note = raw_item.note
 
@@ -241,40 +436,11 @@ class CatalogMatcher:
                 note=note,
             )
 
-        query = raw_name.lower().strip()
-
-        best_sku: Optional[CatalogSKU] = None
-        best_score = 0.0
-
-        # 0. Если известен точный артикул (при редактировании количества, округлении или замене на аналог)
-        if raw_item.target_sku_id:
-            best_sku = next((s for s in self.catalog if s.sku_id == raw_item.target_sku_id), None)
-            if best_sku:
-                best_score = 100.0
-
-        # 1. Точный поиск по индексу алиасов и названий O(1)
-        if not best_sku:
-            best_sku = self._exact_alias_index.get(query)
-            best_score = 100.0 if best_sku else 0.0
-
-        # 2. Нечеткий поиск через RapidFuzz при отсутствии точного совпадения
-        if not best_sku:
-            for entry in self.catalog:
-                candidates = [entry.name.lower()] + entry.aliases
-                for cand in candidates:
-                    score = self._calc_fuzzy_score(query, cand)
-                    if score > best_score:
-                        best_score = float(score)
-                        best_sku = entry
-                        if best_score >= 98.0:
-                            break
-                if best_score >= 98.0:
-                    break
-
+        self._ensure_indexes()
+        best_sku, best_score = self._resolve_best_sku(raw_name.lower().strip(), raw_item.target_sku_id)
         confidence = round(best_score / 100.0, 2)
 
-        # Если товар не похож (score < 65%) — строго NOT_FOUND
-        if not best_sku or confidence < 0.65:
+        if not best_sku or confidence < MIN_MATCH_CONFIDENCE:
             return MatchedItem(
                 raw_name=raw_name,
                 raw_quantity=raw_qty,
@@ -286,69 +452,17 @@ class CatalogMatcher:
                 note=note,
             )
 
-        # 3. Пересчет тары по матрице conversion_rates + физические единицы (г->кг, мл->л)
         base_unit = normalize_unit(best_sku.base_unit)
-        rates = {normalize_unit(k): float(v) for k, v in best_sku.conversion_rates.items()}
-
-        final_qty = raw_qty
-        recalc_hint: Optional[str] = None
-        unit_matched = True
-
-        if norm_raw_unit in rates:
-            factor = rates[norm_raw_unit]
-            if factor <= 0 or math.isnan(factor) or math.isinf(factor):
-                unit_matched = False
-                recalc_hint = f"некорректный коэффициент тары «{norm_raw_unit}»"
-            else:
-                calc_qty = round(raw_qty * factor, 3)
-                if calc_qty > 50000.0:
-                    final_qty = 50000.0
-                    unit_matched = False
-                    recalc_hint = f"превышен лимит 50 000 {base_unit} (запрошено {calc_qty:g})"
-                else:
-                    final_qty = max(0.001, calc_qty)
-                    if norm_raw_unit != base_unit or factor != 1.0:
-                        recalc_hint = f"из {raw_qty:g} {norm_raw_unit} × {factor:g}"
-        elif (norm_raw_unit, base_unit) in PHYSICAL_CONVERSIONS:
-            factor = PHYSICAL_CONVERSIONS[(norm_raw_unit, base_unit)]
-            calc_qty = round(raw_qty * factor, 3)
-            if calc_qty > 50000.0:
-                final_qty = 50000.0
-                unit_matched = False
-                recalc_hint = f"превышен лимит 50 000 {base_unit} (запрошено {calc_qty:g})"
-            else:
-                final_qty = max(0.001, calc_qty)
-                recalc_hint = f"из {raw_qty:g} {norm_raw_unit} пересчитано в {final_qty:g} {base_unit}"
-        elif norm_raw_unit == base_unit:
-            final_qty = min(50000.0, raw_qty)
-        else:
-            # Тара не найдена в коэффициентах товара и не конвертируется стандартно
-            unit_matched = False
-            recalc_hint = f"неизвестная тара «{norm_raw_unit}», требуется уточнение"
-
+        final_qty, unit_matched, recalc_hint = self._convert_unit_quantity(best_sku, raw_qty, norm_raw_unit, base_unit)
         total_sum = round(final_qty * best_sku.price, 2)
 
-        # 4. Проверка кратности упаковки с защитой от выхода за предел 50000.0
-        pack_multiple = best_sku.pack_multiple
         suggested_pack_quantity: Optional[float] = None
         pack_warning: Optional[str] = None
+        if settings.CHECK_PACK_MULTIPLES and norm_raw_unit == base_unit:
+            suggested_pack_quantity, pack_warning = compute_pack_rounding(
+                final_qty, best_sku.pack_multiple, base_unit
+            )
 
-        if settings.CHECK_PACK_MULTIPLES and pack_multiple and pack_multiple > 0 and pack_multiple != 1.0:
-            if norm_raw_unit == base_unit:
-                ratio = final_qty / pack_multiple
-                is_multiple = math.isclose(ratio, round(ratio), rel_tol=1e-5, abs_tol=1e-5)
-                if not is_multiple:
-                    suggested_qty = float(math.ceil(round(ratio, 6)) * pack_multiple)
-                    if suggested_qty > 50000.0:
-                        suggested_qty = float(math.floor(50000.0 / pack_multiple) * pack_multiple)
-                    if 0 < suggested_qty <= 50000.0:
-                        suggested_pack_quantity = suggested_qty
-                        pack_warning = (
-                            f"Отгрузка кратно {pack_multiple:g} {base_unit} (у вас {final_qty:g} {base_unit}). "
-                            f"Округлить до {suggested_qty:g} {base_unit}?"
-                        )
-
-        # 5. Проверка остатка на складе 1С и автоподбор аналогов
         is_out_of_stock = False
         suggested_analog_sku: Optional[str] = None
         suggested_analog_name: Optional[str] = None
@@ -365,11 +479,10 @@ class CatalogMatcher:
                 suggested_analog_name = analog.name
                 suggested_analog_price = analog.price
                 suggested_analog_unit = analog.base_unit
+        elif confidence >= settings.CONFIDENCE_THRESHOLD and unit_matched and best_sku.price > 0:
+            status = MatchStatus.RECOGNIZED
         else:
-            if confidence >= settings.CONFIDENCE_THRESHOLD and unit_matched and best_sku.price > 0:
-                status = MatchStatus.RECOGNIZED
-            else:
-                status = MatchStatus.NEEDS_REVIEW
+            status = MatchStatus.NEEDS_REVIEW
 
         return MatchedItem(
             raw_name=raw_name,
@@ -385,7 +498,7 @@ class CatalogMatcher:
             status=status,
             recalculation_hint=recalc_hint,
             note=note,
-            pack_multiple=pack_multiple,
+            pack_multiple=best_sku.pack_multiple,
             suggested_pack_quantity=suggested_pack_quantity,
             pack_warning=pack_warning,
             is_out_of_stock=is_out_of_stock,
@@ -405,15 +518,27 @@ class CatalogMatcher:
         Вызывает RapidFuzz строго в отдельном системном потоке через asyncio.to_thread().
         Если каталог еще не загружен — подтягивает его напрямую из Битрикс24 на лету.
         """
-        if not self.catalog and settings.BITRIX_WEBHOOK_URL:
-            from app.services.bitrix_sync import sync_catalog_from_bitrix
-            try:
-                synced = await sync_catalog_from_bitrix()
-                if synced:
-                    self.reload(synced)
-            except Exception as exc:
-                logger.error("Ошибка автозагрузки товаров из Битрикс24: %s", exc)
+        if not self.catalog:
+            loop = asyncio.get_running_loop()
+            lock = self._sync_locks.setdefault(loop, asyncio.Lock())
+            async with lock:
+                if not self.catalog:
+                    from app.services.bitrix_sync import load_base_csv, sync_catalog_from_bitrix
 
+                    try:
+                        synced = await sync_catalog_from_bitrix() or load_base_csv()
+                        if synced:
+                            self.reload(synced)
+                    except Exception as exc:
+                        logger.error("Ошибка автозагрузки товаров из Битрикс24 / base.csv: %s", sanitize_error_msg(exc))
+                        try:
+                            csv_items = load_base_csv()
+                            if csv_items:
+                                self.reload(csv_items)
+                        except OSError as csv_exc:
+                            logger.warning("Резервная загрузка base.csv не удалась: %s", sanitize_error_msg(csv_exc))
+
+        await self.sync_state_from_redis_if_stale()
         return await asyncio.to_thread(self.match_order_sync, raw_items)
 
 

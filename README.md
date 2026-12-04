@@ -14,11 +14,10 @@
 1. **Суверенный стек Yandex Cloud (152-ФЗ РФ):**
    - **ASR (Аудио):** Yandex SpeechKit REST API v1 (`oggopus`, `mp3`, `lpcm`), ограничение размера аудио и таймаут ffmpeg.
    - **LLM (Парсер):** Yandex Cloud Foundation Models (YandexGPT Pro / Lite) с резервным эвристическим парсером при отсутствии сети.
-2. **Всеядная омниканальность (5 каналов через вебхуки с авторизацией):**
+2. **Всеядная омниканальность (4 канала через вебхуки с авторизацией):**
    - **Telegram:** `POST /webhook/telegram` (`X-Telegram-Bot-Api-Secret-Token`)
    - **ВКонтакте:** `POST /webhook/vk` (Callback API, валидация secret и confirmation)
    - **WhatsApp:** `POST /webhook/whatsapp` (Green-API / Cloud API, проверка secret)
-   - **Viber:** `POST /webhook/viber` (HMAC SHA-256 сигнатура)
    - **MAX:** `POST /webhook/max` (Корпоративный мессенджер)
    - Изоляция сессий и последовательная обработка: `session_id = f"{platform}:{platform_user_id}"`.
 3. **Защита от сбоев и Concurrency (Redis Distributed Lock):**
@@ -55,7 +54,7 @@ order-copilot-bot/
 │   │   └── database.py          # SQLAlchemy 2.0 Async, модели Orders и OrderOutbox
 │   ├── api/
 │   │   ├── __init__.py
-│   │   └── gateway.py           # Роуты вебхуков для TG, VK, WhatsApp, Viber, MAX
+│   │   └── gateway.py           # Роуты вебхуков для TG, VK, WhatsApp, MAX
 │   └── services/
 │       ├── __init__.py
 │       ├── schemas.py           # DTO: InboundMessage, OutboundMessage, ExtractedOrder, MatchedItem
@@ -117,5 +116,4 @@ Swagger UI документация: [http://localhost:8001/docs](http://localho
 - **Telegram:** `https://your-domain.ru/webhook/telegram`
 - **VKontakte:** Настройки сообщества -> Работа с API -> Callback API -> URL: `https://your-domain.ru/webhook/vk`
 - **WhatsApp (Green-API):** Личный кабинет инстанса -> URL вебхука: `https://your-domain.ru/webhook/whatsapp`
-- **Viber:** Отправка POST в `https://chatapi.viber.com/pa/set_webhook` с url `https://your-domain.ru/webhook/viber`
 - **MAX:** Админка бота -> Webhook URL: `https://your-domain.ru/webhook/max`

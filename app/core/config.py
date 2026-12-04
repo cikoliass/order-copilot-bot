@@ -18,6 +18,10 @@ class Settings(BaseSettings):
     APP_PORT: int = Field(default=8001, description="Порт входящего шлюза FastAPI")
     APP_HOST: str = Field(default="127.0.0.1", description="Хост входящего шлюза FastAPI")
     WEBHOOK_SECRET: str = Field(default="", description="Секретный ключ вебхуков (ОБЯЗАТЕЛЕН в production)")
+    TELEGRAM_WEBHOOK_SECRET: str = Field(default="", description="Секретный токен вебхука Telegram")
+    WHATSAPP_WEBHOOK_SECRET: str = Field(default="", description="Секретный ключ вебхука WhatsApp")
+    MAX_WEBHOOK_SECRET: str = Field(default="", description="Секретный ключ вебхука MAX")
+    INTERNAL_WEBHOOK_SECRET: str = Field(default="", description="Секретный ключ внутренних вебхуков (1С/Битрикс/каталог)")
     ADMIN_USER_IDS: list[str] = Field(
         default_factory=list,
         description="Белый список ID администраторов для сервисных команд (/sync). Формат: platform:user_id",
@@ -39,7 +43,7 @@ class Settings(BaseSettings):
         description="Список разрешенных CORS origins (пустой список = запретить все cross-origin запросы)",
     )
     MAX_REQUEST_BODY_SIZE_MB: int = Field(
-        default=25,
+        default=2,
         description="Максимальный размер тела входящего HTTP-запроса в мегабайтах (защита от OOM/DoS)",
     )
 
@@ -90,16 +94,13 @@ class Settings(BaseSettings):
     GREEN_API_INSTANCE_ID: str = Field(default="", description="Instance ID в Green-API")
     GREEN_API_TOKEN: str = Field(default="", description="API токен Green-API")
 
-    # Viber
-    VIBER_AUTH_TOKEN: str = Field(default="", description="Токен чат-бота Viber")
-    VIBER_SENDER_NAME: str = Field(default="HoReCa Order Co-Pilot", description="Имя отправителя в Viber")
-
     # MAX Corporate Messenger
     MAX_BOT_TOKEN: str = Field(default="", description="Токен корпоративного бота MAX")
-    MAX_API_BASE_URL: str = Field(default="https://platform-api2.max.ru", description="Базовый URL API MAX")
+    MAX_API_BASE_URL: str = Field(default="https://platform-api.max.ru", description="Базовый URL API MAX")
 
     # 1C Integration
-    USE_MOCK_1C: bool = Field(default=True, description="Использовать Mock 1C вместо боевого сервера")
+    USE_1C_WEB: bool = Field(default=True, description="Использовать веб-клиент 1С (Playwright) для боевого проведения")
+    USE_MOCK_1C: bool = Field(default=False, description="Использовать Mock 1C вместо боевого сервера")
     MOCK_1C_URL: str = Field(
         default="http://127.0.0.1:8080/api/v1/mock-1c/orders",
         description="Эндпоинт Mock 1C",
@@ -110,7 +111,17 @@ class Settings(BaseSettings):
     )
     ONEC_USER: Optional[str] = Field(default=None, description="Пользователь HTTP-сервиса 1С")
     ONEC_PASSWORD: Optional[str] = Field(default=None, description="Пароль HTTP-сервиса 1С")
-    ONEC_TIMEOUT_SEC: float = Field(default=5.0, description="Таймаут обращения к 1С в секундах")
+    ONEC_ODATA_URL: str = Field(
+        default="",
+        description="URL OData REST API 1С (например https://.../odata/standard.odata/)",
+    )
+    ONEC_WEB_URL: str = Field(
+        default="",
+        description="URL веб-клиента 1С:Fresh",
+    )
+    ONEC_FRESH_USER: Optional[str] = Field(default=None, description="Логин пользователя 1С:Fresh")
+    ONEC_FRESH_PASSWORD: Optional[str] = Field(default=None, description="Пароль пользователя 1С:Fresh")
+    ONEC_TIMEOUT_SEC: float = Field(default=90.0, description="Таймаут обращения к 1С в секундах")
 
     # Bitrix24 Integration
     BITRIX_WEBHOOK_URL: Optional[str] = Field(

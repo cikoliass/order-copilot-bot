@@ -4,10 +4,17 @@ import subprocess
 from typing import Optional
 import httpx
 from app.core.config import settings
+from app.core.http import get_http_client
+from app.core.security import sanitize_error_msg
 
 logger = logging.getLogger(__name__)
 
 MAX_AUDIO_BYTES = 20 * 1024 * 1024  # 20 МБ лимит для защиты от OOM и DoS
+FFMPEG_MAX_DURATION_SEC = "120"
+FFMPEG_TIMEOUT_SEC = 15.0
+STT_TIMEOUT_SEC = 15.0
+LPCM_SAMPLE_RATE_HZ = 16000
+
 _ffmpeg_semaphore = asyncio.Semaphore(2)
 
 
@@ -27,19 +34,19 @@ def _convert_audio_with_ffmpeg(audio_bytes: bytes) -> tuple[bytes, str]:
     Синхронная конвертация любого аудио/видео (включая video_note из Telegram)
     в потоковый формат OGG Opus для Yandex SpeechKit.
     Флаг -vn отсекает видеопоток, извлекая только чистый звук.
-    Таймаут 15 секунд предотвращает зависание процесса.
     """
     detected = detect_audio_format(audio_bytes)
-    proc = None
+    proc: Optional[subprocess.Popen[bytes]] = None
     try:
         proc = subprocess.Popen(
             [
                 "ffmpeg", "-y",
                 "-nostdin",
+                "-loglevel", "error",
                 "-threads", "1",
                 "-protocol_whitelist", "pipe",
                 "-i", "pipe:0",
-                "-t", "120",  # Максимум 2 минуты голосового заказа
+                "-t", FFMPEG_MAX_DURATION_SEC,
                 "-vn",
                 "-c:a", "libopus",
                 "-b:a", "32k",
@@ -48,9 +55,9 @@ def _convert_audio_with_ffmpeg(audio_bytes: bytes) -> tuple[bytes, str]:
             ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
         )
-        converted, err = proc.communicate(input=audio_bytes, timeout=15.0)
+        converted, _ = proc.communicate(input=audio_bytes, timeout=FFMPEG_TIMEOUT_SEC)
         if proc.returncode == 0 and converted:
             logger.info("ffmpeg: успешно извлечен и сконвертирован звук (%d байт).", len(converted))
             return converted, "oggopus"
@@ -58,8 +65,9 @@ def _convert_audio_with_ffmpeg(audio_bytes: bytes) -> tuple[bytes, str]:
     except subprocess.TimeoutExpired:
         if proc:
             proc.kill()
-        logger.error("Таймаут ffmpeg при конвертации аудио (более 15 сек).")
-    except Exception as conv_err:
+            proc.wait()
+        logger.error("Таймаут ffmpeg при конвертации аудио (более %.0f сек).", FFMPEG_TIMEOUT_SEC)
+    except (subprocess.SubprocessError, OSError) as conv_err:
         logger.warning("Ошибка вызова ffmpeg (%s). Используем исходный формат: %s", conv_err, detected)
     return audio_bytes, (detected if detected != "unknown" else "oggopus")
 
@@ -89,21 +97,14 @@ async def transcribe_voice_yandex(
         logger.warning("YANDEX_API_KEY не задан или тестовый режим. Распознавание речи недоступно.")
         return ""
 
-    # Автоопределение формата: если аудио уже в поддерживаемом формате (OGG Opus или MP3),
-    # отправляем напрямую в SpeechKit без накладных расходов на ffmpeg
     detected = detect_audio_format(audio_bytes)
     if detected in ("oggopus", "mp3"):
         audio_format = detected
     else:
-        # Для видео-кружочков (mp4), webm, m4a конвертируем в OGG Opus
         async with _ffmpeg_semaphore:
             audio_bytes, audio_format = await asyncio.to_thread(_convert_audio_with_ffmpeg, audio_bytes)
 
-    headers = {
-        "Authorization": f"Api-Key {api_key}",
-    }
-
-    params = {
+    params: dict[str, str | int] = {
         "topic": "general",
         "lang": "ru-RU",
         "format": audio_format,
@@ -116,28 +117,24 @@ async def transcribe_voice_yandex(
         params["format"] = "mp3"
     elif "wav" in fmt_lower or "pcm" in fmt_lower:
         params["format"] = "lpcm"
-        params["sampleRateHertz"] = 16000
+        params["sampleRateHertz"] = LPCM_SAMPLE_RATE_HZ
     else:
         params["format"] = "oggopus"
 
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        try:
-            response = await client.post(
-                settings.YANDEX_STT_URL,
-                params=params,
-                headers=headers,
-                content=audio_bytes,
-            )
-            if response.status_code != 200:
-                logger.error(
-                    "SpeechKit вернул ошибку HTTP %d: %s",
-                    response.status_code,
-                    response.text,
-                )
-                return ""
-
-            result_json = response.json()
-            return result_json.get("result", "").strip()
-        except Exception as exc:
-            logger.error("Сбой запроса к Yandex SpeechKit STT: %s", exc)
+    headers = {"Authorization": f"Api-Key {api_key}"}
+    client = get_http_client(timeout=STT_TIMEOUT_SEC)
+    try:
+        response = await client.post(
+            settings.YANDEX_STT_URL,
+            params=params,
+            headers=headers,
+            content=audio_bytes,
+            timeout=STT_TIMEOUT_SEC,
+        )
+        if response.status_code != 200:
+            logger.error("SpeechKit вернул ошибку HTTP %d: %s", response.status_code, sanitize_error_msg(response.text[:300]))
             return ""
+        return str(response.json().get("result", "")).strip()
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.error("Сбой запроса к Yandex SpeechKit STT: %s", sanitize_error_msg(exc))
+        return ""

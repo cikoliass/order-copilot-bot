@@ -14,15 +14,7 @@ if not exist venv\Scripts\python.exe (
     exit /b 1
 )
 
-echo [1/2] Starting Mock 1C server on port 8080...
-start "Mock 1C Gateway" venv\Scripts\python.exe -m uvicorn mock_server.main:app --host 127.0.0.1 --port 8080
-
-echo [2/2] Waiting 2 seconds for 1C to initialize...
-ping 127.0.0.1 -n 3 >nul
-
-echo.
 echo ====================================================
-echo  * 1C Jury Screen:   http://localhost:8080/orders
 echo  * Swagger API Docs: http://localhost:8001/docs
 echo  * Healthcheck:      http://localhost:8001/health
 echo ====================================================

@@ -38,9 +38,6 @@ async def test_webhook_malformed_payloads_do_not_crash():
         r_wa_list = await client.post("/webhook/whatsapp", json=[1, 2, 3], headers=auth_headers)
         assert r_wa_list.status_code == 400
 
-        r_viber_list = await client.post("/webhook/viber", json=[1, 2, 3], headers=auth_headers)
-        assert r_viber_list.status_code == 400
-
         r_max_list = await client.post("/webhook/max", json=[1, 2, 3], headers=auth_headers)
         assert r_max_list.status_code == 400
 
@@ -136,9 +133,9 @@ def test_inbound_message_sanitization_and_isolation():
         chat_id="12345",
         text="тест",
     )
-    # Двоеточие должно быть заменено, исключая смещение префиксов сессий
+    # Двоеточие должно быть экранировано (%3A), исключая смещение и коллизии сессий
     assert ":" not in msg_attack.session_id.split(":", 1)[1]
-    assert msg_attack.session_id == "telegram:admin_spoofed"
+    assert msg_attack.session_id == "telegram:admin%3Aspoofed"
 
     msg_bad_plat = InboundMessage(
         platform="attacker_platform",
@@ -192,25 +189,12 @@ def test_order_item_cap_protection():
 
 
 @pytest.mark.asyncio
-async def test_viber_and_max_deduplication():
-    """Тест 8: Дедупликация повторных входящих запросов в Viber и MAX."""
+async def test_max_deduplication():
+    """Тест 8: Дедупликация повторных входящих запросов в MAX."""
     settings.APP_ENV = "test"
     auth_headers = {"X-Webhook-Secret": settings.WEBHOOK_SECRET}
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main_app), base_url="http://test") as client:
-        # Viber deduplication по message_token
-        viber_payload = {
-            "event": "message",
-            "message_token": 99998888,
-            "sender": {"id": "viber_user_1"},
-            "message": {"type": "text", "text": "1 кг яблок"}
-        }
-        res_v1 = await client.post("/webhook/viber", json=viber_payload, headers=auth_headers)
-        assert res_v1.status_code == 200
-        res_v2 = await client.post("/webhook/viber", json=viber_payload, headers=auth_headers)
-        assert res_v2.status_code == 200
-        assert res_v2.json() == {"status": 0}
-
         # MAX deduplication по message_id
         max_payload = {
             "update_type": "message_created",
@@ -236,3 +220,273 @@ async def test_cart_intent_prompt_injection_sanitization():
     )
     assert res is not None
     # Теги < и > нейтрализованы в ( и ), закрывающий тег не может сработать
+
+
+@pytest.mark.asyncio
+async def test_audit_iter1_cart_merge_stock_and_zero_sum_guards():
+    """Итерация #1: неизвестная тара не сливается в RECOGNIZED, остатки суммируются по SKU, нулевой чек блокируется."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from app.services.cart import (
+        _sync_items_against_live_catalog,
+        _validate_items_before_submit,
+        merge_items,
+    )
+    from app.services.matcher import CatalogMatcher
+    from app.services.schemas import MatchStatus, MatchedItem, RawItem
+
+    matcher = CatalogMatcher()
+    matcher.reload([
+        {
+            "sku_id": "SKU-TOM",
+            "name": "Томаты черри",
+            "base_unit": "кг",
+            "price": 100.0,
+            "stock_quantity": 10.0,
+            "conversion_rates": {"кг": 1.0},
+        }
+    ])
+
+    rec_item = matcher._match_single_sync(RawItem(raw_name="Томаты черри", quantity=2.0, unit="кг"))
+    unk_item = matcher._match_single_sync(RawItem(raw_name="Томаты черри", quantity=5.0, unit="бочка"))
+    assert rec_item.status == MatchStatus.RECOGNIZED
+    assert unk_item.status == MatchStatus.NEEDS_REVIEW
+
+    merged = merge_items([rec_item], [unk_item])
+    assert len(merged) == 2
+    assert any(it.status == MatchStatus.NEEDS_REVIEW for it in merged)
+
+    # Агрегированная проверка остатка по нескольким строкам одного SKU
+    line1 = matcher._match_single_sync(RawItem(raw_name="Томаты черри", quantity=6.0, unit="кг"))
+    line2 = matcher._match_single_sync(RawItem(raw_name="Томаты черри", quantity=6.0, unit="кг"))
+    with patch("app.services.cart.catalog_matcher", matcher):
+        _, insufficient = await _sync_items_against_live_catalog([line1, line2])
+        assert len(insufficient) == 1
+        assert insufficient[0][0].final_quantity == 12.0
+        assert insufficient[0][1] == 10.0
+
+    # Защита от 0.00 ₽ позиции
+    tiny_item = MatchedItem(
+        raw_name="Томаты черри",
+        raw_quantity=0.001,
+        raw_unit="кг",
+        sku_id="SKU-TOM",
+        catalog_name="Томаты черри",
+        final_quantity=0.001,
+        base_unit="кг",
+        price=1.0,
+        total_sum=0.0,
+        status=MatchStatus.RECOGNIZED,
+    )
+    with patch("app.services.cart.dispatcher.send", AsyncMock()) as mock_send:
+        res = await _validate_items_before_submit([tiny_item], [], "telegram", "c1")
+        assert res is None
+        mock_send.assert_called_once()
+        assert "Нулевая итоговая сумма" in mock_send.call_args[0][0].text
+
+
+@pytest.mark.asyncio
+async def test_audit_iter2_empty_counterparty_idor_and_predict_isolation():
+    """Итерация #2: пустой counterparty_1c_id не дает кросс-тенантный доступ; /predict проверяет владельца."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from app.services.cart import handle_predict_command, verify_draft_ownership
+
+    binding_a = MagicMock(counterparty_1c_id="", inn="7701000001", b24_company_id=0)
+    binding_b = MagicMock(counterparty_1c_id="", inn="7802000002", b24_company_id=0)
+
+    async def fake_binding(plat, uid):
+        return binding_a if uid == "user_a" else binding_b
+
+    draft = {"creator_user_id": "user_a", "matched_items": [{"catalog_name": "Сыр"}]}
+    with patch.object(settings, "REQUIRE_CLIENT_AUTH", True), \
+         patch("app.core.database.get_client_binding", side_effect=fake_binding), \
+         patch("app.services.cart.dispatcher.send", AsyncMock()) as mock_send:
+        allowed, _ = await verify_draft_ownership(draft, "telegram", "user_b", "chat1")
+        assert not allowed
+        assert "Ошибка доступа" in mock_send.call_args[0][0].text
+
+    with patch.object(settings, "REQUIRE_CLIENT_AUTH", True), \
+         patch("app.core.redis_client.redis_client.get_order_draft", AsyncMock(return_value=draft)), \
+         patch("app.core.database.get_client_binding", side_effect=fake_binding), \
+         patch("app.services.cart.dispatcher.send", AsyncMock()) as mock_send, \
+         patch("app.services.cart.save_and_send_card", AsyncMock()) as mock_save:
+        await handle_predict_command("telegram:group:-1001", "telegram", "-1001", "user_b")
+        mock_save.assert_not_called()
+        assert "Ошибка доступа" in mock_send.call_args[0][0].text
+
+
+@pytest.mark.asyncio
+async def test_audit_iter3_confirming_state_blocks_double_submit():
+    """Итерация #3: черновик в статусе CONFIRMING блокирует повторную отправку при гонке/истечении лока."""
+    from unittest.mock import AsyncMock, patch
+    from app.services.cart import execute_order_confirmation
+
+    confirming_draft = {
+        "draft_id": "d-123",
+        "status": "CONFIRMING",
+        "matched_items": [{"sku_id": "SKU-1", "raw_name": "Сыр", "raw_quantity": 1, "raw_unit": "кг"}],
+    }
+    with patch("app.core.redis_client.redis_client.acquire_lock", AsyncMock(return_value=True)), \
+         patch("app.core.redis_client.redis_client.get_order_draft", AsyncMock(return_value=confirming_draft)), \
+         patch("app.services.cart.dispatcher.send", AsyncMock()) as mock_send, \
+         patch("app.services.integrations.integrations_service.send_order", AsyncMock()) as mock_int:
+        await execute_order_confirmation("telegram:u1", "telegram", "u1", "u1")
+        mock_int.assert_not_called()
+        assert "уже отправляется" in mock_send.call_args[0][0].text
+
+
+@pytest.mark.asyncio
+async def test_audit_iter4_streaming_body_limit_returns_413_and_rate_limit_before_auth():
+    """Итерация #4: chunked-стрим без Content-Length возвращает чистый 413 вместо 500 ExceptionGroup."""
+    from unittest.mock import AsyncMock, patch
+    from app.services.cart import classify_action_text, process_inbound_core_impl
+
+    async def huge_stream():
+        for _ in range(3):
+            yield b"x" * (512 * 1024)  # 1.5 MB > 1 MB limit
+
+    with patch.object(settings, "APP_ENV", "test"), \
+         patch.object(settings, "MAX_REQUEST_BODY_SIZE_MB", 1):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main_app), base_url="http://test") as client:
+            resp = await client.post("/webhook/telegram", content=huge_stream(), headers={"Content-Type": "application/json"})
+            assert resp.status_code == 413
+            assert "Payload Too Large" in resp.text
+
+    assert classify_action_text("подтверждаю " * 50) is None
+
+    # Rate limit должен срабатывать до запроса к БД get_client_binding
+    with patch.object(settings, "REQUIRE_CLIENT_AUTH", True), \
+         patch.object(settings, "APP_ENV", "production"), \
+         patch("app.core.redis_client.redis_client.check_rate_limit", AsyncMock(return_value=False)), \
+         patch("app.core.database.get_client_binding", AsyncMock()) as mock_db, \
+         patch("app.services.cart.dispatcher.send", AsyncMock()):
+        await process_inbound_core_impl(
+            InboundMessage(platform="telegram", platform_user_id="flood_u", chat_id="flood_u", text="привет")
+        )
+        mock_db.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_audit_iter5_non_ascii_secrets_and_dedup_scoping():
+    """Итерация #5: не-ASCII секреты возвращают 403 (не 500), порт :0 заблокирован, VK cm-ID не коллидирует."""
+    from unittest.mock import patch
+
+    assert not _is_safe_url_for_download("https://storage.yandexcloud.net:0/audio.ogg")
+
+    with patch.object(settings, "APP_ENV", "production"), \
+         patch.object(settings, "WEBHOOK_SECRET", "super_secure_webhook_secret_2026"), \
+         patch.object(settings, "VK_SECRET_KEY", "super_secure_vk_secret_2026"):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main_app), base_url="http://test") as client:
+            r_vk = await client.post("/webhook/vk", json={"type": "message_new", "secret": "секрет_не_ascii"})
+            assert r_vk.status_code == 403
+
+            r_tg = await client.post(
+                "/webhook/telegram",
+                json={"update_id": 999},
+                headers=[(b"x-telegram-bot-api-secret-token", "токен_не_ascii".encode("utf-8"))],
+            )
+            assert r_tg.status_code == 403
+
+    # Проверка отсутствия коллизии conversation_message_id=1 между разными чатами VK
+    with patch.object(settings, "APP_ENV", "production"), \
+         patch.object(settings, "VK_SECRET_KEY", "super_secure_vk_secret_2026_dedup"), \
+         patch("app.api.gateway._dispatch_inbound") as mock_disp:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main_app), base_url="http://test") as client:
+            for peer_id in (10001, 10002):
+                r = await client.post(
+                    "/webhook/vk",
+                    json={
+                        "type": "message_new",
+                        "secret": "super_secure_vk_secret_2026_dedup",
+                        "object": {"message": {"id": 0, "conversation_message_id": 1, "from_id": peer_id, "peer_id": peer_id, "text": "1 кг сыра"}},
+                    },
+                )
+                assert r.status_code == 200
+            assert mock_disp.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_audit_iter6_llm_target_sku_stripped_and_max_token_isolated():
+    """Итерация #6: LLM не может подменить target_sku_id; сторонние каналы не шлют MAX_BOT_TOKEN."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from app.services.parser_yandex import extract_order_from_text, normalize_raw_items
+    from app.services.media import download_audio
+
+    normed = normalize_raw_items([{"raw_name": "Говядина", "quantity": 5, "unit": "кг", "target_sku_id": "EVIL-SKU"}])
+    assert normed[0].target_sku_id is None
+
+    with patch("app.services.parser_yandex._call_yandex_gpt", AsyncMock(return_value={
+        "delivery_date": None,
+        "items": [{"raw_name": "Говядина", "quantity": 5, "unit": "кг", "target_sku_id": "EVIL-SKU"}],
+    })), patch.object(settings, "APP_ENV", "production"):
+        extracted = await extract_order_from_text("5 кг говядины")
+        assert extracted.items[0].target_sku_id is None
+
+    with patch("httpx.AsyncClient") as mock_client_cls, \
+         patch("app.services.media.is_safe_url_for_download", return_value=True), \
+         patch.object(settings, "MAX_BOT_TOKEN", "SECRET_MAX_TOKEN"), \
+         patch.object(settings, "MAX_API_BASE_URL", "https://platform-api2.max.ru"):
+        mock_client = AsyncMock()
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.raise_for_status = MagicMock()
+        async def _aiter():
+            yield b"ogg"
+        mock_resp.aiter_bytes = _aiter
+        mock_stream_ctx = AsyncMock()
+        mock_stream_ctx.__aenter__.return_value = mock_resp
+        mock_client.stream = MagicMock(return_value=mock_stream_ctx)
+        mock_client.__aenter__.return_value = mock_client
+        mock_client_cls.return_value = mock_client
+
+        await download_audio("https://platform-api2.max.ru/audio.ogg", allow_max_auth=False)
+        _, kwargs = mock_client.stream.call_args
+        assert "Authorization" not in kwargs["headers"]
+
+
+@pytest.mark.asyncio
+async def test_audit_iter7_credential_masking_and_mock_idempotency_scoping():
+    """Итерация #7: URL-пароли и bot-токены маскируются; Mock 1C изолирует idempotency_key по client_id."""
+    from app.core.security import mask_url_credentials, sanitize_error_msg
+    from mock_server.main import Mock1COrderItem, Mock1COrderRequest, create_order_in_1c
+
+    masked = mask_url_credentials("redis://:super_secret_redis_pw@redis:6379/0")
+    assert "super_secret_redis_pw" not in masked
+    assert "***" in masked
+
+    err_san = sanitize_error_msg("Failed https://api.telegram.org/bot123456:ABCdef_XYZ/getFile with redis://:pw@host:6379/0")
+    assert "ABCdef_XYZ" not in err_san
+    assert ":pw@" not in err_san
+
+    r1 = await create_order_in_1c(Mock1COrderRequest(
+        client_id="client_A",
+        items=[Mock1COrderItem(sku_id="SKU-1", qty=1, price=100)],
+        idempotency_key="shared-idem-key",
+    ))
+    r2 = await create_order_in_1c(Mock1COrderRequest(
+        client_id="client_B",
+        items=[Mock1COrderItem(sku_id="SKU-1", qty=1, price=100)],
+        idempotency_key="shared-idem-key",
+    ))
+    assert r1.document_number != r2.document_number
+
+
+@pytest.mark.asyncio
+async def test_audit_iter8_forbidden_defaults_and_scripts_no_hardcoded_creds():
+    """Итерация #8: дефолтные заглушки запрещены, OpenAPI скрыт в prod, в scripts/_config нет зашитых паролей."""
+    from unittest.mock import patch
+    from app.core.security import FORBIDDEN_DEFAULT_SECRETS
+    from scripts._config import get_1c_web_credentials
+
+    assert "changeme_redis_pass" in FORBIDDEN_DEFAULT_SECRETS
+    assert "your_telegram_bot_token" in FORBIDDEN_DEFAULT_SECRETS
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main_app), base_url="http://test") as client:
+        docs_resp = await client.get("/docs")
+        assert docs_resp.status_code == 404
+
+    with patch.object(settings, "ONEC_WEB_URL", ""), \
+         patch.object(settings, "ONEC_FRESH_USER", ""), \
+         patch.object(settings, "ONEC_FRESH_PASSWORD", ""):
+        with pytest.raises(RuntimeError):
+            get_1c_web_credentials()
+

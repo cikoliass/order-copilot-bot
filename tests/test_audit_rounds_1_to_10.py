@@ -51,9 +51,10 @@ def test_round1_ssrf_allowlist_and_max_token_isolation():
     assert not _is_safe_url_for_download("https://storage.yandexcloud.net:8443/audio.ogg")
 
     # 4. Доверенные CDN мессенджеров разрешены
-    assert _is_safe_url_for_download("https://storage.yandexcloud.net/audio.ogg")
-    assert _is_safe_url_for_download("https://platform-api2.max.ru/audio.ogg")
-    assert _is_safe_url_for_download("https://api.telegram.org/audio.ogg")
+    with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("213.180.193.243", 443))]):
+        assert _is_safe_url_for_download("https://storage.yandexcloud.net/audio.ogg")
+        assert _is_safe_url_for_download("https://platform-api2.max.ru/audio.ogg")
+        assert _is_safe_url_for_download("https://api.telegram.org/audio.ogg")
 
 
 @pytest.mark.asyncio

@@ -14,3 +14,8 @@ orders_enterprise.db
 *.log
 *.zip
 project_codebase.txt
+1c_auth.json
+scratch/
+*.png
+!docs/*.png
+!docs/**/*.png

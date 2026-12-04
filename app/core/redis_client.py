@@ -4,9 +4,30 @@ import time
 import uuid
 from typing import Any, Optional
 import redis.asyncio as aioredis
+from redis.exceptions import RedisError
 from app.core.config import settings
+from app.core.security import mask_url_credentials, sanitize_error_msg
 
 logger = logging.getLogger(__name__)
+
+REDIS_SOCKET_TIMEOUT_SEC = 2.0
+REDIS_RECONNECT_INTERVAL_SEC = 10.0
+DEFAULT_LOCK_TTL_SEC = 60
+DEFAULT_DRAFT_TTL_SEC = 86400
+DEFAULT_DEDUP_TTL_SEC = 300
+DEFAULT_RATE_LIMIT_MAX_REQUESTS = 30
+DEFAULT_RATE_LIMIT_WINDOW_SEC = 60
+
+MAX_FALLBACK_ENTRIES = 5000
+MAX_EXPIRED_DRAFT_EVICT_BATCH = 1000
+MAX_OLD_DRAFT_EVICT_BATCH = 500
+MAX_EXPIRED_RATE_LIMIT_EVICT_BATCH = 1000
+MAX_HELD_LOCKS_TRACKED = 5000
+
+STOP_LIST_KEY = "catalog:stop_list"
+STOCKS_KEY = "catalog:stocks"
+DRAFT_KEY_PREFIX = "order:draft:"
+RATE_LIMIT_KEY_PREFIX = "rate_limit:"
 
 LUA_RELEASE_LOCK = """
 if redis.call("get", KEYS[1]) == ARGV[1] then
@@ -20,7 +41,7 @@ end
 class RedisClient:
     """Пул соединений с Redis с поддержкой распределенных локов и кэширования сессий."""
 
-    def __init__(self, url: str):
+    def __init__(self, url: str) -> None:
         self.url = url
         self._redis: Optional[aioredis.Redis] = None
         self._in_memory_fallback: dict[str, Any] = {}
@@ -36,18 +57,47 @@ class RedisClient:
         if not self._use_fallback:
             return
         now = time.time()
-        if now - self._last_reconnect_attempt < 10.0:
+        if now - self._last_reconnect_attempt < REDIS_RECONNECT_INTERVAL_SEC:
             return
         self._last_reconnect_attempt = now
         try:
             if self._redis:
                 await self._redis.ping()
                 self._use_fallback = False
-                logger.info("Подключение к Redis восстановлено: %s", self.url)
+                logger.info("Подключение к Redis восстановлено: %s", mask_url_credentials(self.url))
             else:
                 await self.connect()
-        except Exception:
-            pass
+        except (RedisError, OSError) as exc:
+            logger.debug("Переподключение к Redis не удалось: %s", sanitize_error_msg(exc))
+
+    async def _get_active_redis(self) -> Optional[aioredis.Redis]:
+        await self._try_reconnect()
+        if not self._use_fallback and self._redis is not None:
+            return self._redis
+        return None
+
+    def _evict_expired_locks(self, now: float) -> None:
+        if len(self._in_memory_locks) <= MAX_HELD_LOCKS_TRACKED:
+            return
+        expired = [k for k, (_, exp) in self._in_memory_locks.items() if exp <= now]
+        for key in expired:
+            self._in_memory_locks.pop(key, None)
+            self._held_lock_tokens.pop(key, None)
+
+    def _evict_stale_drafts(self, now: float) -> None:
+        """Безопасное вытеснение ТОЛЬКО черновиков для защиты от OOM/DoS."""
+        if len(self._in_memory_fallback) <= MAX_FALLBACK_ENTRIES:
+            return
+        expired_drafts = [
+            k for k, v in self._in_memory_fallback.items()
+            if k.startswith(DRAFT_KEY_PREFIX) and isinstance(v, tuple) and len(v) == 2 and v[1] < now
+        ]
+        for ek in expired_drafts[:MAX_EXPIRED_DRAFT_EVICT_BATCH]:
+            self._in_memory_fallback.pop(ek, None)
+        if len(self._in_memory_fallback) > MAX_FALLBACK_ENTRIES:
+            draft_keys = [k for k in self._in_memory_fallback if k.startswith(DRAFT_KEY_PREFIX)]
+            for old_k in draft_keys[:MAX_OLD_DRAFT_EVICT_BATCH]:
+                self._in_memory_fallback.pop(old_k, None)
 
     async def connect(self) -> None:
         try:
@@ -55,126 +105,122 @@ class RedisClient:
                 self.url,
                 encoding="utf-8",
                 decode_responses=True,
-                socket_timeout=2.0,
-                socket_connect_timeout=2.0,
+                socket_timeout=REDIS_SOCKET_TIMEOUT_SEC,
+                socket_connect_timeout=REDIS_SOCKET_TIMEOUT_SEC,
             )
             await self._redis.ping()
             self._use_fallback = False
-            logger.info("Успешное подключение к Redis: %s", self.url)
-        except Exception as exc:
+            logger.info("Успешное подключение к Redis: %s", mask_url_credentials(self.url))
+        except (RedisError, OSError, ValueError) as exc:
             self._use_fallback = True
             logger.warning(
                 "Redis недоступен (%s). Переключение на встроенный in-memory fallback: %s",
-                self.url,
-                exc,
+                mask_url_credentials(self.url),
+                sanitize_error_msg(exc),
             )
 
     async def close(self) -> None:
         if self._redis and not self._use_fallback:
             try:
                 await self._redis.aclose()
-            except Exception as exc:
-                logger.warning("Ошибка закрытия соединения с Redis: %s", exc)
+            except (RedisError, OSError) as exc:
+                logger.warning("Ошибка закрытия соединения с Redis: %s", sanitize_error_msg(exc))
 
     async def ping(self) -> bool:
-        await self._try_reconnect()
-        if self._use_fallback or not self._redis:
+        client = await self._get_active_redis()
+        if not client:
             return False
         try:
-            return bool(await self._redis.ping())
-        except Exception:
+            return bool(await client.ping())
+        except (RedisError, OSError):
             return False
 
-    async def acquire_lock(self, key: str, timeout: int = 60, lock_token: Optional[str] = None) -> bool:
+    async def acquire_lock(self, key: str, timeout: int = DEFAULT_LOCK_TTL_SEC, lock_token: Optional[str] = None) -> bool:
         """
         Атомарный distributed lock с уникальным токеном владения.
         Возвращает True, если лок успешно взят, иначе False.
         """
-        await self._try_reconnect()
+        client = await self._get_active_redis()
         lock_key = f"lock:{key}"
         token = lock_token or str(uuid.uuid4())
 
-        if not self._use_fallback and self._redis:
+        if client:
             try:
-                acquired = await self._redis.set(lock_key, token, nx=True, ex=timeout)
+                acquired = await client.set(lock_key, token, nx=True, ex=timeout)
                 if acquired:
-                    self._held_lock_tokens[lock_key] = token
+                    if lock_token is None:
+                        if len(self._held_lock_tokens) >= MAX_HELD_LOCKS_TRACKED:
+                            oldest_key = next(iter(self._held_lock_tokens))
+                            self._held_lock_tokens.pop(oldest_key, None)
+                        self._held_lock_tokens[lock_key] = token
                     return True
                 return False
-            except Exception as exc:
-                logger.warning("Сбой Redis при acquire_lock: %s. Используем fallback-лок.", exc)
+            except (RedisError, OSError) as exc:
+                logger.warning("Сбой Redis при acquire_lock: %s. Используем fallback-лок.", sanitize_error_msg(exc))
 
         now = time.time()
-        # Очистка протухшего лока
+        self._evict_expired_locks(now)
         if lock_key in self._in_memory_locks:
             _, expire_at = self._in_memory_locks[lock_key]
             if now < expire_at:
                 return False
 
         self._in_memory_locks[lock_key] = (token, now + timeout)
-        self._held_lock_tokens[lock_key] = token
+        if lock_token is None:
+            if len(self._held_lock_tokens) >= MAX_HELD_LOCKS_TRACKED:
+                oldest_key = next(iter(self._held_lock_tokens))
+                self._held_lock_tokens.pop(oldest_key, None)
+            self._held_lock_tokens[lock_key] = token
         return True
 
     async def release_lock(self, key: str, lock_token: Optional[str] = None) -> None:
         """Безопасное освобождение распределенного лока (синхронно в Redis и локальном кэше)."""
-        await self._try_reconnect()
+        client = await self._get_active_redis()
         lock_key = f"lock:{key}"
-        token = lock_token or self._held_lock_tokens.pop(lock_key, None)
-
+        held_local = self._held_lock_tokens.get(lock_key)
+        token = lock_token or held_local
         if not token:
             return
+        if held_local == token:
+            self._held_lock_tokens.pop(lock_key, None)
 
-        # Всегда очищаем локальный fallback-лок, если токен совпадает
         if lock_key in self._in_memory_locks:
             held_token, _ = self._in_memory_locks[lock_key]
             if held_token == token:
                 self._in_memory_locks.pop(lock_key, None)
 
-        if not self._use_fallback and self._redis:
+        if client:
             try:
-                await self._redis.eval(LUA_RELEASE_LOCK, 1, lock_key, token)
-            except Exception as exc:
-                logger.warning("Сбой Redis при release_lock: %s", exc)
+                await client.eval(LUA_RELEASE_LOCK, 1, lock_key, token)
+            except (RedisError, OSError) as exc:
+                logger.warning("Сбой Redis при release_lock: %s", sanitize_error_msg(exc))
 
-    async def set_order_draft(self, session_id: str, data: dict, ttl: int = 86400) -> None:
+    async def set_order_draft(self, session_id: str, data: dict[str, Any], ttl: int = DEFAULT_DRAFT_TTL_SEC) -> None:
         """Сохранение черновика заказа сессии в Redis с защитой от переполнения памяти."""
-        await self._try_reconnect()
-        key = f"order:draft:{session_id}"
+        client = await self._get_active_redis()
+        key = f"{DRAFT_KEY_PREFIX}{session_id}"
         serialized = json.dumps(data, ensure_ascii=False)
-        if not self._use_fallback and self._redis:
+        if client:
             try:
-                await self._redis.set(key, serialized, ex=ttl)
+                await client.set(key, serialized, ex=ttl)
                 return
-            except Exception as exc:
-                logger.warning("Сбой Redis при сохранении черновика: %s", exc)
+            except (RedisError, OSError) as exc:
+                logger.warning("Сбой Redis при сохранении черновика: %s", sanitize_error_msg(exc))
 
         now = time.time()
         self._in_memory_fallback[key] = (serialized, now + ttl)
-        # Очистка устаревших черновиков для защиты от OOM/DoS (безопасное вытеснение ТОЛЬКО черновиков)
-        if len(self._in_memory_fallback) > 5000:
-            expired_drafts = [
-                k for k, v in self._in_memory_fallback.items()
-                if k.startswith("order:draft:") and isinstance(v, tuple) and len(v) == 2 and v[1] < now
-            ]
-            for ek in expired_drafts[:1000]:
-                self._in_memory_fallback.pop(ek, None)
-            if len(self._in_memory_fallback) > 5000:
-                draft_keys = [k for k in self._in_memory_fallback.keys() if k.startswith("order:draft:")]
-                for old_k in draft_keys[:500]:
-                    self._in_memory_fallback.pop(old_k, None)
+        self._evict_stale_drafts(now)
 
-    async def get_order_draft(self, session_id: str) -> Optional[dict]:
+    async def get_order_draft(self, session_id: str) -> Optional[dict[str, Any]]:
         """Получение сохраненного черновика заказа."""
-        await self._try_reconnect()
-        key = f"order:draft:{session_id}"
-        if not self._use_fallback and self._redis:
+        client = await self._get_active_redis()
+        key = f"{DRAFT_KEY_PREFIX}{session_id}"
+        if client:
             try:
-                raw = await self._redis.get(key)
-                if raw:
-                    return json.loads(raw)
-                return None
-            except Exception as exc:
-                logger.warning("Сбой Redis при чтении черновика: %s", exc)
+                raw = await client.get(key)
+                return json.loads(raw) if raw else None
+            except (RedisError, OSError, json.JSONDecodeError) as exc:
+                logger.warning("Сбой Redis при чтении черновика: %s", sanitize_error_msg(exc))
 
         item = self._in_memory_fallback.get(key)
         if not item:
@@ -187,118 +233,119 @@ class RedisClient:
 
     async def clear_order_draft(self, session_id: str) -> None:
         """Удаление черновика заказа после подтверждения или отмены."""
-        await self._try_reconnect()
-        key = f"order:draft:{session_id}"
-        if not self._use_fallback and self._redis:
+        client = await self._get_active_redis()
+        key = f"{DRAFT_KEY_PREFIX}{session_id}"
+        if client:
             try:
-                await self._redis.delete(key)
+                await client.delete(key)
                 return
-            except Exception as exc:
-                logger.warning("Сбой Redis при удалении черновика: %s", exc)
+            except (RedisError, OSError) as exc:
+                logger.warning("Сбой Redis при удалении черновика: %s", sanitize_error_msg(exc))
 
         self._in_memory_fallback.pop(key, None)
 
-    async def check_and_set_dedup(self, update_key: str, ttl_sec: int = 300) -> bool:
+    async def check_and_set_dedup(self, update_key: str, ttl_sec: int = DEFAULT_DEDUP_TTL_SEC) -> bool:
         """Возвращает True, если апдейт УЖЕ обрабатывался (дубликат)."""
-        await self._try_reconnect()
+        client = await self._get_active_redis()
         key = f"dedup:upd:{update_key}"
-        if not self._use_fallback and self._redis:
+        if client:
             try:
-                created = await self._redis.set(key, "1", nx=True, ex=ttl_sec)
+                created = await client.set(key, "1", nx=True, ex=ttl_sec)
                 return not bool(created)
-            except Exception as exc:
-                logger.warning("Сбой Redis при дедупликации апдейта: %s", exc)
+            except (RedisError, OSError) as exc:
+                logger.warning("Сбой Redis при дедупликации апдейта: %s", sanitize_error_msg(exc))
         return False
 
-    # Управление стоп-листом и остатками (персистентность между рестартами)
     async def add_stop_list_item(self, sku_id: str) -> None:
-        await self._try_reconnect()
-        key = "catalog:stop_list"
-        if not self._use_fallback and self._redis:
+        client = await self._get_active_redis()
+        if client:
             try:
-                await self._redis.sadd(key, str(sku_id))
+                await client.sadd(STOP_LIST_KEY, str(sku_id))
                 return
-            except Exception:
-                pass
-        self._in_memory_fallback.setdefault(key, set()).add(str(sku_id))
+            except (RedisError, OSError) as exc:
+                logger.warning("Сбой Redis при добавлении в стоп-лист: %s", sanitize_error_msg(exc))
+        self._in_memory_fallback.setdefault(STOP_LIST_KEY, set()).add(str(sku_id))
 
     async def remove_stop_list_item(self, sku_id: str) -> None:
-        await self._try_reconnect()
-        key = "catalog:stop_list"
-        if not self._use_fallback and self._redis:
+        client = await self._get_active_redis()
+        if client:
             try:
-                await self._redis.srem(key, str(sku_id))
+                await client.srem(STOP_LIST_KEY, str(sku_id))
                 return
-            except Exception:
-                pass
-        if key in self._in_memory_fallback and isinstance(self._in_memory_fallback[key], set):
-            self._in_memory_fallback[key].discard(str(sku_id))
+            except (RedisError, OSError) as exc:
+                logger.warning("Сбой Redis при удалении из стоп-листа: %s", sanitize_error_msg(exc))
+        stop_set = self._in_memory_fallback.get(STOP_LIST_KEY)
+        if isinstance(stop_set, set):
+            stop_set.discard(str(sku_id))
 
     async def get_stop_list(self) -> set[str]:
-        await self._try_reconnect()
-        key = "catalog:stop_list"
-        if not self._use_fallback and self._redis:
+        client = await self._get_active_redis()
+        if client:
             try:
-                members = await self._redis.smembers(key)
+                members = await client.smembers(STOP_LIST_KEY)
                 return set(members or [])
-            except Exception:
-                pass
-        res = self._in_memory_fallback.get(key)
+            except (RedisError, OSError) as exc:
+                logger.warning("Сбой Redis при чтении стоп-листа: %s", sanitize_error_msg(exc))
+        res = self._in_memory_fallback.get(STOP_LIST_KEY)
         return set(res) if isinstance(res, set) else set()
 
     async def set_stock_override(self, sku_id: str, qty: float) -> None:
-        await self._try_reconnect()
-        key = "catalog:stocks"
-        if not self._use_fallback and self._redis:
+        client = await self._get_active_redis()
+        if client:
             try:
-                await self._redis.hset(key, str(sku_id), str(qty))
+                await client.hset(STOCKS_KEY, str(sku_id), str(qty))
                 return
-            except Exception:
-                pass
-        self._in_memory_fallback.setdefault(key, {})[str(sku_id)] = qty
+            except (RedisError, OSError) as exc:
+                logger.warning("Сбой Redis при обновлении остатка: %s", sanitize_error_msg(exc))
+        self._in_memory_fallback.setdefault(STOCKS_KEY, {})[str(sku_id)] = qty
 
     async def get_stock_overrides(self) -> dict[str, float]:
-        await self._try_reconnect()
-        key = "catalog:stocks"
-        if not self._use_fallback and self._redis:
+        client = await self._get_active_redis()
+        if client:
             try:
-                raw_dict = await self._redis.hgetall(key)
+                raw_dict = await client.hgetall(STOCKS_KEY)
                 return {k: float(v) for k, v in raw_dict.items()}
-            except Exception:
-                pass
-        res = self._in_memory_fallback.get(key)
+            except (RedisError, OSError, ValueError) as exc:
+                logger.warning("Сбой Redis при чтении остатков: %s", sanitize_error_msg(exc))
+        res = self._in_memory_fallback.get(STOCKS_KEY)
         return dict(res) if isinstance(res, dict) else {}
 
-    async def check_rate_limit(self, key: str, max_requests: int = 30, window_sec: int = 60) -> bool:
+    async def check_rate_limit(
+        self,
+        key: str,
+        max_requests: int = DEFAULT_RATE_LIMIT_MAX_REQUESTS,
+        window_sec: int = DEFAULT_RATE_LIMIT_WINDOW_SEC,
+    ) -> bool:
         """Rate-limiting по скользящему окну (Sliding Window Log) в Redis / fallback."""
-        await self._try_reconnect()
-        rl_key = f"rate_limit:{key}"
+        client = await self._get_active_redis()
+        rl_key = f"{RATE_LIMIT_KEY_PREFIX}{key}"
         now = time.time()
-        if not self._use_fallback and self._redis:
+        if client:
             try:
-                pipe = self._redis.pipeline()
+                pipe = client.pipeline()
                 pipe.zremrangebyscore(rl_key, 0, now - window_sec)
                 pipe.zadd(rl_key, {f"{now}:{uuid.uuid4().hex[:8]}": now})
                 pipe.zcard(rl_key)
                 pipe.expire(rl_key, window_sec)
                 results = await pipe.execute()
-                count = results[2]
-                return count <= max_requests
-            except Exception as exc:
-                logger.warning("Сбой Redis при проверке rate limit: %s", exc)
+                return int(results[2]) <= max_requests
+            except (RedisError, OSError) as exc:
+                logger.warning("Сбой Redis при проверке rate limit: %s", sanitize_error_msg(exc))
 
         bucket = self._in_memory_fallback.setdefault(rl_key, [])
         if isinstance(bucket, list):
-            self._in_memory_fallback[rl_key] = [ts for ts in bucket if ts > now - window_sec]
-            self._in_memory_fallback[rl_key].append(now)
-            allowed = len(self._in_memory_fallback[rl_key]) <= max_requests
-            # Защита от утечки памяти: периодическая очистка протухших ключей rate_limit
-            if len(self._in_memory_fallback) > 5000:
+            cutoff = now - window_sec
+            filtered = [ts for ts in bucket if ts > cutoff]
+            allowed = len(filtered) < max_requests
+            if allowed:
+                filtered.append(now)
+            self._in_memory_fallback[rl_key] = filtered
+            if len(self._in_memory_fallback) > MAX_FALLBACK_ENTRIES:
                 stale_keys = [
                     k for k, v in self._in_memory_fallback.items()
-                    if k.startswith("rate_limit:") and isinstance(v, list) and (not v or v[-1] <= now - window_sec)
+                    if k.startswith(RATE_LIMIT_KEY_PREFIX) and isinstance(v, list) and (not v or v[-1] <= cutoff)
                 ]
-                for sk in stale_keys[:1000]:
+                for sk in stale_keys[:MAX_EXPIRED_RATE_LIMIT_EVICT_BATCH]:
                     self._in_memory_fallback.pop(sk, None)
             return allowed
         return True
