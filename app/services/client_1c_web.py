@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import re
+import sys
 from typing import Any, Optional
 from weakref import WeakKeyDictionary
 from playwright.async_api import Locator, Page, async_playwright
@@ -232,6 +233,16 @@ async def _add_order_row(page: Page, row_idx: int, item: dict[str, Any]) -> None
     await page.wait_for_timeout(1000)
 
 
+def _run_in_proactor_loop(**kwargs: Any) -> str:
+    """Запускает Playwright в отдельном потоке с ProactorEventLoop (обход SelectorEventLoop на Windows)."""
+    loop = asyncio.ProactorEventLoop()
+    try:
+        asyncio.set_event_loop(loop)
+        return loop.run_until_complete(_create_1c_order_web_impl(**kwargs))
+    finally:
+        loop.close()
+
+
 async def create_1c_order_web(
     items: list[dict[str, Any]],
     client_name: str = "Ассоль",
@@ -244,15 +255,18 @@ async def create_1c_order_web(
     Создает и сохраняет реальный документ «Заказ клиента» в веб-клиенте 1С:Fresh.
     Ограничивает число параллельных браузеров Chromium через Semaphore(2).
     """
+    kwargs: dict[str, Any] = {
+        "items": items,
+        "client_name": client_name,
+        "warehouse_name": warehouse_name,
+        "comment": comment,
+        "delivery_date": delivery_date,
+        "timeout_sec": timeout_sec,
+    }
     async with _get_chromium_semaphore():
-        return await _create_1c_order_web_impl(
-            items=items,
-            client_name=client_name,
-            warehouse_name=warehouse_name,
-            comment=comment,
-            delivery_date=delivery_date,
-            timeout_sec=timeout_sec,
-        )
+        if sys.platform == "win32" and not isinstance(asyncio.get_running_loop(), asyncio.ProactorEventLoop):
+            return await asyncio.to_thread(_run_in_proactor_loop, **kwargs)
+        return await _create_1c_order_web_impl(**kwargs)
 
 
 async def _create_1c_order_web_impl(

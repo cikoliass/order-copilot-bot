@@ -9,9 +9,11 @@ export interface CartItem {
   base_unit: string;
   price: number;
   total_sum: number;
-  status: "RECOGNIZED" | "NEEDS_REVIEW" | "NOT_FOUND" | "OUT_OF_STOCK";
+  status: "RECOGNIZED" | "NEEDS_REVIEW" | "AMBIGUOUS" | "NOT_FOUND" | "OUT_OF_STOCK";
+  unit_incompatible?: boolean;
   recalculation_hint: string | null;
   pack_warning: string | null;
+  ambiguous_candidates?: string[];
   is_out_of_stock: boolean;
   suggested_analog_sku: string | null;
   suggested_analog_name: string | null;
@@ -71,9 +73,23 @@ export const webappApi = {
     }),
   parseVoice: (blob: Blob) => {
     const form = new FormData();
-    form.append("voice", blob, "voice.ogg");
+    const mime = (blob.type || "").toLowerCase();
+    const ext = mime.includes("ogg")
+      ? "ogg"
+      : mime.includes("mp4") || mime.includes("m4a")
+        ? "mp4"
+        : mime.includes("wav")
+          ? "wav"
+          : "webm";
+    form.append("voice", blob, `voice.${ext}`);
     return apiFetch<CartState>("/api/webapp/cart/parse", { method: "POST", body: form });
   },
+  addItem: (sku_id: string, quantity = 1, unit?: string) =>
+    apiFetch<CartState>("/api/webapp/cart/add", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sku_id, quantity, unit }),
+    }),
   updateItem: (itemId: string, quantity: number, unit?: string) =>
     apiFetch<CartState>(`/api/webapp/cart/items/${encodeURIComponent(itemId)}`, {
       method: "PATCH",

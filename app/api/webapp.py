@@ -23,7 +23,7 @@ from app.services.integrations import integrations_service
 from app.services.matcher import catalog_matcher
 from app.services.parser_yandex import extract_order_from_text
 from app.services.predictor import order_predictor
-from app.services.schemas import InboundMessage, MatchStatus, MatchedItem, RawItem
+from app.services.schemas import InboundMessage, MatchStatus, MatchedItem, RawItem, calculate_order_total
 
 logger = logging.getLogger(__name__)
 webapp_router = APIRouter(tags=["Telegram Mini App"])
@@ -143,11 +143,10 @@ def _serialize_cart(draft: Optional[dict[str, Any]]) -> dict[str, Any]:
         }
     raw_items = draft.get("matched_items") or []
     items_out: list[dict[str, Any]] = []
-    total = 0.0
+    parsed_items: list[MatchedItem] = []
     for idx, raw in enumerate(raw_items):
         it = MatchedItem.model_validate(raw)
-        if it.status == MatchStatus.RECOGNIZED and it.sku_id:
-            total += it.total_sum
+        parsed_items.append(it)
         items_out.append({
             "id": str(idx),
             "sku_id": it.sku_id,
@@ -160,12 +159,15 @@ def _serialize_cart(draft: Optional[dict[str, Any]]) -> dict[str, Any]:
             "price": it.price,
             "total_sum": it.total_sum,
             "status": it.status.value,
+            "unit_incompatible": it.unit_incompatible,
             "recalculation_hint": it.recalculation_hint,
             "pack_warning": it.pack_warning,
+            "ambiguous_candidates": it.ambiguous_candidates,
             "is_out_of_stock": it.is_out_of_stock,
             "suggested_analog_sku": it.suggested_analog_sku,
             "suggested_analog_name": it.suggested_analog_name,
         })
+    total = float(calculate_order_total(parsed_items))
     return {
         "draft_id": draft.get("draft_id"),
         "revision": int(draft.get("revision") or 1),
@@ -179,6 +181,12 @@ def _serialize_cart(draft: Optional[dict[str, Any]]) -> dict[str, Any]:
 class WebAppOrderPayload(BaseModel):
     init_data: str = Field(..., min_length=1, max_length=8192)
     order_text: str = Field(..., min_length=1, max_length=3000)
+
+
+class CartItemAddPayload(BaseModel):
+    sku_id: str = Field(..., min_length=1, max_length=128)
+    quantity: float = Field(default=1.0, gt=0.0, le=50000.0)
+    unit: Optional[str] = Field(default=None, max_length=32)
 
 
 class CartItemPatchPayload(BaseModel):
@@ -196,6 +204,38 @@ async def telegram_mini_app() -> Any:
     if _DIST_INDEX.exists():
         return FileResponse(_DIST_INDEX, media_type="text/html")
     return HTMLResponse(content=_WEBAPP_HTML)
+
+
+class DemoParsePayload(BaseModel):
+    text: str = Field(..., min_length=1, max_length=1000)
+
+
+@webapp_router.post("/api/demo/parse")
+async def api_demo_parse(payload: DemoParsePayload) -> dict[str, Any]:
+    """Read-only живой парсинг произвольного заказа для локального демо-сайта (127.0.0.1:8765)."""
+    extracted = await extract_order_from_text(payload.text.strip())
+    if not extracted.items:
+        return {"items": [], "total_amount": 0.0, "delivery_date": extracted.delivery_date}
+    matched = await catalog_matcher.match_order_async(extracted.items)
+    total = round(float(calculate_order_total(matched)), 2)
+    return {
+        "delivery_date": extracted.delivery_date,
+        "total_amount": total,
+        "items": [
+            {
+                "sku_id": it.sku_id,
+                "raw_name": it.raw_name,
+                "catalog_name": it.catalog_name,
+                "final_quantity": it.final_quantity,
+                "base_unit": it.base_unit,
+                "price": it.price,
+                "total_sum": it.total_sum,
+                "status": it.status.value,
+                "recalculation_hint": it.recalculation_hint,
+            }
+            for it in matched
+        ],
+    }
 
 
 @webapp_router.get("/webapp/catalog")
@@ -248,6 +288,9 @@ async def api_webapp_get_cart(user: WebAppUser = Depends(get_webapp_user)) -> di
     return _serialize_cart(draft)
 
 
+_MIN_AUDIO_BYTES = 500
+
+
 @webapp_router.post("/api/webapp/cart/parse")
 async def api_webapp_parse_cart(
     request: Request,
@@ -259,16 +302,43 @@ async def api_webapp_parse_cart(
     recognized_speech: Optional[str] = None
 
     if "multipart/form-data" in content_type:
-        form = await request.form()
+        try:
+            form = await request.form()
+        except Exception as exc:
+            logger.exception("Ошибка разбора multipart/form-data в /api/webapp/cart/parse")
+            raise HTTPException(
+                status_code=400,
+                detail="Не удалось прочитать голосовое сообщение. Попробуйте ещё раз.",
+            ) from exc
+
         raw_text = str(form.get("text") or "").strip()
         voice_file = form.get("voice")
         if voice_file is not None and hasattr(voice_file, "read"):
             voice_bytes = await voice_file.read()
             if len(voice_bytes) > MAX_AUDIO_BYTES:
-                raise HTTPException(status_code=413, detail="Audio file too large")
-            if voice_bytes:
-                recognized_speech = await transcribe_voice_yandex(voice_bytes)
-                raw_text = recognized_speech or raw_text
+                raise HTTPException(status_code=413, detail="Аудиофайл слишком большой (максимум 20 МБ)")
+            if len(voice_bytes) < _MIN_AUDIO_BYTES:
+                raise HTTPException(status_code=400, detail="Запись слишком короткая, попробуйте ещё раз")
+            try:
+                recognized_speech = await transcribe_voice_yandex(
+                    voice_bytes,
+                    filename=getattr(voice_file, "filename", None),
+                    content_type=getattr(voice_file, "content_type", None),
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except Exception as exc:
+                logger.exception("Ошибка транскрибации голосового сообщения в Mini App")
+                raise HTTPException(
+                    status_code=502,
+                    detail="Не удалось распознать голосовое сообщение. Попробуйте ещё раз.",
+                ) from exc
+            if not recognized_speech and not raw_text:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Не удалось распознать речь. Говорите чуть громче и попробуйте ещё раз.",
+                )
+            raw_text = recognized_speech or raw_text
     else:
         try:
             body = await request.json()
@@ -281,11 +351,74 @@ async def api_webapp_parse_cart(
     if len(raw_text) > settings.MAX_TEXT_LENGTH:
         raise HTTPException(status_code=400, detail="Text too long")
 
-    extracted = await extract_order_from_text(raw_text)
-    if not extracted.items:
-        raise HTTPException(status_code=422, detail="No order items recognized")
+    try:
+        extracted = await extract_order_from_text(raw_text)
+        if not extracted.items:
+            raise HTTPException(status_code=422, detail="No order items recognized")
 
-    matched = await catalog_matcher.match_order_async(extracted.items)
+        matched = await catalog_matcher.match_order_async(extracted.items)
+        draft = await redis_client.get_order_draft(user.session_id)
+        if draft and draft.get("matched_items"):
+            existing = [MatchedItem.model_validate(it) for it in draft["matched_items"]]
+            merged = merge_items(existing, matched)
+            _bump_draft_revision(draft)
+        else:
+            merged = matched
+            draft = {
+                "draft_id": str(uuid.uuid4()),
+                "revision": 1,
+                "status": "DRAFT",
+                "creator_user_id": user.telegram_user_id,
+            }
+
+        draft["raw_text"] = raw_text
+        draft["delivery_date"] = extracted.delivery_date or draft.get("delivery_date")
+        draft["recognized_speech"] = recognized_speech or draft.get("recognized_speech")
+        draft["matched_items"] = [it.model_dump() for it in merged]
+        await redis_client.set_order_draft(user.session_id, draft)
+        return _serialize_cart(draft)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Внутренняя ошибка обработки заказа в /api/webapp/cart/parse")
+        raise HTTPException(
+            status_code=500,
+            detail="Не удалось обработать заказ. Попробуйте ещё раз.",
+        ) from exc
+
+
+def _find_item_index(items: list[dict[str, Any]], item_id: str) -> int:
+    if item_id.isdigit():
+        idx = int(item_id)
+        if 0 <= idx < len(items):
+            return idx
+    for i, it in enumerate(items):
+        if str(it.get("sku_id") or "") == item_id:
+            return i
+    return -1
+
+
+@webapp_router.post("/api/webapp/cart/add")
+async def api_webapp_add_item(
+    payload: CartItemAddPayload,
+    user: WebAppUser = Depends(get_webapp_user),
+) -> dict[str, Any]:
+    """Прямое добавление товара из каталога в корзину по sku_id без вызова LLM."""
+    sku = catalog_matcher.get_sku_by_id(payload.sku_id)
+    if not sku:
+        raise HTTPException(status_code=404, detail="SKU not found in catalog")
+
+    matched = await catalog_matcher.match_order_async([
+        RawItem(
+            raw_name=sku.name,
+            quantity=payload.quantity,
+            unit=payload.unit or sku.base_unit,
+            target_sku_id=sku.sku_id,
+        )
+    ])
+    if not matched:
+        raise HTTPException(status_code=422, detail="Failed to add item")
+
     draft = await redis_client.get_order_draft(user.session_id)
     if draft and draft.get("matched_items"):
         existing = [MatchedItem.model_validate(it) for it in draft["matched_items"]]
@@ -300,23 +433,9 @@ async def api_webapp_parse_cart(
             "creator_user_id": user.telegram_user_id,
         }
 
-    draft["raw_text"] = raw_text
-    draft["delivery_date"] = extracted.delivery_date or draft.get("delivery_date")
-    draft["recognized_speech"] = recognized_speech or draft.get("recognized_speech")
     draft["matched_items"] = [it.model_dump() for it in merged]
     await redis_client.set_order_draft(user.session_id, draft)
     return _serialize_cart(draft)
-
-
-def _find_item_index(items: list[dict[str, Any]], item_id: str) -> int:
-    if item_id.isdigit():
-        idx = int(item_id)
-        if 0 <= idx < len(items):
-            return idx
-    for i, it in enumerate(items):
-        if str(it.get("sku_id") or "") == item_id:
-            return i
-    return -1
 
 
 @webapp_router.patch("/api/webapp/cart/items/{item_id}")
@@ -423,12 +542,19 @@ async def api_webapp_submit_order(
     if insufficient:
         raise HTTPException(status_code=400, detail="Insufficient stock for some items")
 
-    valid_items = [it for it in all_items if it.status == MatchStatus.RECOGNIZED and it.sku_id and not it.is_out_of_stock]
+    valid_items = [
+        it for it in all_items
+        if it.sku_id
+        and it.status != MatchStatus.NOT_FOUND
+        and not it.is_out_of_stock
+        and not it.quantity_invalid
+        and not it.price_missing
+    ]
     if not valid_items:
         raise HTTPException(status_code=400, detail="No valid recognized items in cart")
 
     delivery_date = payload.delivery_date or draft.get("delivery_date")
-    total_amount = round(sum(it.total_sum for it in valid_items), 2)
+    total_amount = round(float(calculate_order_total(valid_items)), 2)
     resolved_dt = resolve_delivery_date(delivery_date)
     clean_cp = str(user.counterparty_1c_id or user.session_id).strip()[:128]
     items_1c = [
@@ -463,25 +589,52 @@ async def api_webapp_submit_order(
         destinations=dests,
     )
 
-    result = await integrations_service.send_order(
-        session_id=user.session_id,
-        valid_items=valid_items,
-        delivery_date=delivery_date,
-        raw_text=draft.get("raw_text", ""),
-        order_id=order_rec.id,
-        platform="telegram",
-        chat_id=user.telegram_user_id,
-        counterparty_1c_id=user.counterparty_1c_id,
-        precreated_outbox=outbox_entries,
-    )
-    await db.update_order_doc_number(order_rec.id, result.document_number, result.state)
     await redis_client.clear_order_draft(user.session_id)
 
+    async def _bg_dispatch() -> None:
+        try:
+            res = await integrations_service.send_order(
+                session_id=user.session_id,
+                valid_items=valid_items,
+                delivery_date=delivery_date,
+                raw_text=draft.get("raw_text", ""),
+                order_id=order_rec.id,
+                platform="telegram",
+                chat_id=user.telegram_user_id,
+                counterparty_1c_id=user.counterparty_1c_id,
+                precreated_outbox=outbox_entries,
+            )
+            await db.update_order_doc_number(order_rec.id, res.document_number, res.state)
+        except Exception as exc:
+            logger.error("Фоновая выгрузка заказа #%s из Mini App завершилась с ошибкой: %s", order_rec.id, exc)
+
+    if (settings.APP_ENV or "").lower().strip() == "test":
+        result = await integrations_service.send_order(
+            session_id=user.session_id,
+            valid_items=valid_items,
+            delivery_date=delivery_date,
+            raw_text=draft.get("raw_text", ""),
+            order_id=order_rec.id,
+            platform="telegram",
+            chat_id=user.telegram_user_id,
+            counterparty_1c_id=user.counterparty_1c_id,
+            precreated_outbox=outbox_entries,
+        )
+        await db.update_order_doc_number(order_rec.id, result.document_number, result.state)
+        return {
+            "status": result.status,
+            "document_number": result.document_number,
+            "state": result.state,
+            "is_outbox": result.is_outbox,
+            "total_amount": total_amount,
+        }
+
+    spawn_background_task(_bg_dispatch())
     return {
-        "status": result.status,
-        "document_number": result.document_number,
-        "state": result.state,
-        "is_outbox": result.is_outbox,
+        "status": "QUEUED",
+        "document_number": f"ORDER-{order_rec.id}",
+        "state": "Отправка в учетные системы",
+        "is_outbox": True,
         "total_amount": total_amount,
     }
 

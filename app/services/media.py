@@ -86,7 +86,7 @@ async def download_audio(
         hostname = (parsed.hostname or "").lower()
         safe_log_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
 
-        expected_max_host = urllib.parse.urlparse(settings.MAX_API_BASE_URL).hostname or "platform-api2.max.ru"
+        expected_max_host = urllib.parse.urlparse(settings.MAX_API_BASE_URL).hostname or "platform-api.max.ru"
         headers: dict[str, str] = {}
         if allow_max_auth and settings.MAX_BOT_TOKEN and hostname == expected_max_host.lower():
             headers["Authorization"] = settings.MAX_BOT_TOKEN

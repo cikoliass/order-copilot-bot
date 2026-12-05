@@ -1,8 +1,37 @@
 import math
 import re
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from enum import Enum
 from typing import Any, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, computed_field
+
+MONEY_QUANT = Decimal("0.01")
+QTY_QUANT = Decimal("0.001")
+
+
+def to_decimal(value: Any, default: Decimal = Decimal("0")) -> Decimal:
+    """Безопасное преобразование значения в Decimal без промежуточных ошибок float."""
+    if isinstance(value, Decimal):
+        return default if (value.is_nan() or value.is_infinite()) else value
+    if value is None:
+        return default
+    try:
+        d = Decimal(str(value).strip().replace(",", "."))
+        if d.is_nan() or d.is_infinite():
+            return default
+        return d
+    except (InvalidOperation, ValueError, TypeError):
+        return default
+
+
+def round_money(value: Decimal) -> Decimal:
+    """Банковское/бухгалтерское округление суммы до копеек (ROUND_HALF_UP)."""
+    return value.quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+
+
+def round_qty(value: Decimal) -> Decimal:
+    """Округление количества до 3 знаков после запятой."""
+    return value.quantize(QTY_QUANT, rounding=ROUND_HALF_UP)
 
 MAX_ORDER_QUANTITY = 50000.0
 MIN_ORDER_QUANTITY = 0.001
@@ -79,6 +108,7 @@ def compute_pack_rounding(
 class MatchStatus(str, Enum):
     RECOGNIZED = "RECOGNIZED"        # 🟢 Сопоставлено с высокой уверенностью (>= 0.85)
     NEEDS_REVIEW = "NEEDS_REVIEW"    # 🟡 Требует внимания оператора / повара (< 0.85)
+    AMBIGUOUS = "AMBIGUOUS"          # 🟠 Неоднозначное совпадение (несколько близких кандидатов)
     NOT_FOUND = "NOT_FOUND"          # 🟡 Не найдено в справочнике
     OUT_OF_STOCK = "OUT_OF_STOCK"    # 🔴 Закончился на складе (предложен аналог)
 
@@ -90,6 +120,8 @@ class RawItem(BaseModel):
     raw_name: str = Field(..., min_length=1, max_length=255, description="Исходное наименование товара")
     quantity: float = Field(default=1.0, gt=0, le=MAX_ORDER_QUANTITY, description="Количество (строго > 0 и <= 50000)")
     unit: str = Field(default="шт", max_length=32, description="Единица измерения (кг, коробка, мешок, шт)")
+    pack_size: Optional[float] = Field(default=None, gt=0, le=MAX_ORDER_QUANTITY, description="Размер одной единицы тары")
+    pack_unit: Optional[str] = Field(default=None, max_length=32, description="Единица измерения размера тары")
     note: Optional[str] = Field(default=None, max_length=500, description="Примечание/пожелание к позиции")
     target_sku_id: Optional[str] = Field(default=None, max_length=128, description="Принудительный SKU при пересчете известной позиции")
 
@@ -107,6 +139,7 @@ class CatalogSKU(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     sku_id: str = Field(default="SKU-000")
+    guid_1c: Optional[str] = Field(default=None, description="GUID номенклатуры в 1С OData")
     name: str = Field(..., description="Официальное наименование в 1С/Битрикс24")
     base_unit: str = Field(default="шт", description="Базовая единица учета (кг, шт, л)")
     price: float = Field(default=0.0, description="Цена за базовую единицу в рублях")
@@ -163,6 +196,7 @@ class CatalogSKU(BaseModel):
 
         return cls(
             sku_id=str(sku_id),
+            guid_1c=(str(data["guid_1c"]).strip() if data.get("guid_1c") else None),
             name=name,
             base_unit=base_unit,
             price=price,
@@ -196,11 +230,28 @@ class MatchedItem(BaseModel):
     suggested_pack_quantity: Optional[float] = None
     pack_warning: Optional[str] = None
 
+    ambiguous_candidates: list[str] = Field(default_factory=list)
+    unit_incompatible: bool = False
+    quantity_invalid: bool = False
+    price_missing: bool = False
+
     is_out_of_stock: bool = False
     suggested_analog_sku: Optional[str] = None
     suggested_analog_name: Optional[str] = None
     suggested_analog_price: Optional[float] = None
     suggested_analog_unit: Optional[str] = None
+
+
+def calculate_order_total(items: list[MatchedItem]) -> Decimal:
+    """Детерминированный расчёт итоговой суммы заказа на Decimal без ошибок float."""
+    total = Decimal("0.00")
+    for item in items:
+        if item.status == MatchStatus.OUT_OF_STOCK or item.quantity_invalid or item.price_missing:
+            continue
+        line = round_money(to_decimal(item.total_sum))
+        if line > Decimal("0"):
+            total += line
+    return round_money(total)
 
 
 class OutboundButton(BaseModel):

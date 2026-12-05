@@ -39,194 +39,232 @@ async def _ack_vk_event_safe(client: httpx.AsyncClient, event_id: Any, uid: str,
 
 
 async def run_vk_polling_bridge(token: str) -> None:
-    """Фоновый мост Long-Polling для ВКонтакте при локальной разработке."""
-    try:
-        async with httpx.AsyncClient(timeout=POLL_HTTP_TIMEOUT_SEC) as client:
-            res = await client.post(
-                "https://api.vk.com/method/groups.getById",
-                data={"access_token": token, "v": "5.199"},
-            )
-            g_data = res.json()
-            groups = g_data.get("response", {}).get("groups", [])
-            if not groups or "error" in g_data:
-                logger.error("Не удалось получить данные группы VK: %s", g_data.get("error"))
-                return
-
-            group_id, group_name = groups[0]["id"], groups[0]["name"]
-            await client.post(
-                "https://api.vk.com/method/groups.setLongPollSettings",
-                data={
-                    "group_id": group_id,
-                    "enabled": 1,
-                    "message_new": 1,
-                    "message_event": 1,
-                    "access_token": token,
-                    "v": "5.199",
-                },
-            )
-
-            async def _get_lp_server() -> tuple[Optional[str], Optional[str], Any]:
-                r = await client.post(
-                    "https://api.vk.com/method/groups.getLongPollServer",
-                    data={"group_id": group_id, "access_token": token, "v": "5.199"},
+    """Фоновый мост Long-Polling для ВКонтакте при локальной разработке с автоперезапуском."""
+    backoff = RETRY_SLEEP_SEC
+    while True:
+        try:
+            async with httpx.AsyncClient(timeout=POLL_HTTP_TIMEOUT_SEC) as client:
+                res = await client.post(
+                    "https://api.vk.com/method/groups.getById",
+                    data={"access_token": token, "v": "5.199"},
                 )
-                d = r.json().get("response", {})
-                return d.get("server"), d.get("key"), d.get("ts")
+                g_data = res.json()
+                groups = g_data.get("response", {}).get("groups", [])
+                if not groups or "error" in g_data:
+                    logger.error("Не удалось получить данные группы VK: %s", g_data.get("error"))
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2.0, 30.0)
+                    continue
 
-            server, key, ts = await _get_lp_server()
-            if not server:
-                logger.error("Не удалось получить VK LongPoll сервер")
-                return
+                group_id, group_name = groups[0]["id"], groups[0]["name"]
+                await client.post(
+                    "https://api.vk.com/method/groups.setLongPollSettings",
+                    data={
+                        "group_id": group_id,
+                        "enabled": 1,
+                        "message_new": 1,
+                        "message_event": 1,
+                        "access_token": token,
+                        "v": "5.199",
+                    },
+                )
 
-            logger.info("📡 Запуск VK Long-Polling для сообщества «%s» (id=%s)...", group_name, group_id)
-            while True:
-                try:
-                    resp = await client.get(f"{server}?act=a_check&key={key}&ts={ts}&wait={POLL_WAIT_SEC}")
-                    data = resp.json()
-                    if "failed" in data:
-                        if data["failed"] == 1:
-                            ts = data["ts"]
-                        else:
+                async def _get_lp_server() -> tuple[Optional[str], Optional[str], Any]:
+                    r = await client.post(
+                        "https://api.vk.com/method/groups.getLongPollServer",
+                        data={"group_id": group_id, "access_token": token, "v": "5.199"},
+                    )
+                    d = r.json().get("response", {})
+                    return d.get("server"), d.get("key"), d.get("ts")
+
+                server, key, ts = await _get_lp_server()
+                if not server:
+                    logger.error("Не удалось получить VK LongPoll сервер, повтор через %.0f сек...", backoff)
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2.0, 30.0)
+                    continue
+
+                backoff = RETRY_SLEEP_SEC
+                logger.info("📡 Запуск VK Long-Polling для сообщества «%s» (id=%s)...", group_name, group_id)
+                while True:
+                    try:
+                        if not server:
                             server, key, ts = await _get_lp_server()
-                        continue
+                            if not server:
+                                await asyncio.sleep(ERROR_BACKOFF_SLEEP_SEC)
+                                continue
+                        resp = await client.get(f"{server}?act=a_check&key={key}&ts={ts}&wait={POLL_WAIT_SEC}")
+                        if resp.status_code != 200:
+                            logger.warning("VK LongPoll вернул HTTP %d", resp.status_code)
+                            await asyncio.sleep(ERROR_BACKOFF_SLEEP_SEC)
+                            continue
+                        data = resp.json()
+                        if "failed" in data:
+                            if data["failed"] == 1:
+                                ts = data["ts"]
+                            else:
+                                server, key, ts = await _get_lp_server()
+                            continue
 
-                    ts = data.get("ts", ts)
-                    for update in data.get("updates", []):
-                        ev_type, obj = update.get("type"), update.get("object", {})
-                        if ev_type == "message_new":
-                            msg = obj.get("message", {})
-                            uid = str(msg.get("from_id", ""))
-                            peer_id = str(msg.get("peer_id", uid))
-                            msg_id = msg.get("id")
-                            conv_msg_id = msg.get("conversation_message_id")
-                            dedup_key = (
-                                f"vk:{msg_id}"
-                                if msg_id
-                                else (f"vk_cm:{peer_id}:{conv_msg_id}" if conv_msg_id else None)
-                            )
-                            if dedup_key and await is_duplicate_update_async(dedup_key):
-                                continue
-                            inb = build_inbound_safe(
-                                platform="vk",
-                                platform_user_id=uid,
-                                chat_id=peer_id,
-                                text=msg.get("text", ""),
-                                voice_url=extract_vk_voice_url(msg.get("attachments")),
-                            )
-                            if inb:
-                                spawn_background_task(process_inbound_core(inb))
-                        elif ev_type == "message_event":
-                            uid = str(obj.get("user_id", ""))
-                            peer_id = str(obj.get("peer_id", uid))
-                            ev_id = obj.get("event_id")
-                            if ev_id and await is_duplicate_update_async(f"vk_ev:{uid}:{ev_id}"):
-                                continue
-                            await _ack_vk_event_safe(client, ev_id, uid, peer_id, token)
-                            inb = build_inbound_safe(
-                                platform="vk",
-                                platform_user_id=uid,
-                                chat_id=peer_id,
-                                callback_data=extract_vk_callback_action(obj.get("payload")),
-                            )
-                            if inb:
-                                spawn_background_task(process_inbound_core(inb))
-                except asyncio.CancelledError:
-                    break
-                except Exception as exc:
-                    logger.warning("Ошибка цикла VK Long-Polling: %s", redact_dispatcher_secrets(exc))
-                    await asyncio.sleep(RETRY_SLEEP_SEC)
-    except asyncio.CancelledError:
-        logger.info("VK Long-Polling остановлен.")
-    except Exception as exc:
-        logger.error("Критический сбой VK Long-Polling: %s", redact_dispatcher_secrets(exc))
+                        backoff = RETRY_SLEEP_SEC
+                        ts = data.get("ts", ts)
+                        for update in data.get("updates", []):
+                            ev_type, obj = update.get("type"), update.get("object", {})
+                            if ev_type == "message_new":
+                                msg = obj.get("message", {})
+                                uid = str(msg.get("from_id", ""))
+                                peer_id = str(msg.get("peer_id", uid))
+                                msg_id = msg.get("id")
+                                conv_msg_id = msg.get("conversation_message_id")
+                                dedup_key = (
+                                    f"vk:{msg_id}"
+                                    if msg_id
+                                    else (f"vk_cm:{peer_id}:{conv_msg_id}" if conv_msg_id else None)
+                                )
+                                if dedup_key and await is_duplicate_update_async(dedup_key):
+                                    continue
+                                inb = build_inbound_safe(
+                                    platform="vk",
+                                    platform_user_id=uid,
+                                    chat_id=peer_id,
+                                    text=msg.get("text", ""),
+                                    voice_url=extract_vk_voice_url(msg.get("attachments")),
+                                )
+                                if inb:
+                                    spawn_background_task(process_inbound_core(inb))
+                            elif ev_type == "message_event":
+                                uid = str(obj.get("user_id", ""))
+                                peer_id = str(obj.get("peer_id", uid))
+                                ev_id = obj.get("event_id")
+                                if ev_id and await is_duplicate_update_async(f"vk_ev:{uid}:{ev_id}"):
+                                    continue
+                                await _ack_vk_event_safe(client, ev_id, uid, peer_id, token)
+                                inb = build_inbound_safe(
+                                    platform="vk",
+                                    platform_user_id=uid,
+                                    chat_id=peer_id,
+                                    callback_data=extract_vk_callback_action(obj.get("payload")),
+                                )
+                                if inb:
+                                    spawn_background_task(process_inbound_core(inb))
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning("Ошибка цикла VK Long-Polling: %s", redact_dispatcher_secrets(exc))
+                        await asyncio.sleep(RETRY_SLEEP_SEC)
+        except asyncio.CancelledError:
+            logger.info("VK Long-Polling остановлен.")
+            return
+        except Exception as exc:
+            logger.error("Сбой VK Long-Polling (%s), перезапуск через %.0f сек...", redact_dispatcher_secrets(exc), backoff)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2.0, 30.0)
 
 
 async def run_telegram_polling_bridge(token: str) -> None:
-    """Фоновый мост Long-Polling для Telegram при локальной разработке."""
-    try:
-        from aiogram import Dispatcher
-        from aiogram.types import CallbackQuery, Message
+    """Фоновый мост Long-Polling для Telegram при локальной разработке с автоперезапуском."""
+    from aiogram import Dispatcher
+    from aiogram.types import CallbackQuery, Message
 
-        bot = create_telegram_bot(token)
-        dispatcher.set_telegram_bot(bot)
-        dp = Dispatcher()
+    backoff = RETRY_SLEEP_SEC
+    while True:
+        bot = None
+        try:
+            bot = create_telegram_bot(token)
+            dispatcher.set_telegram_bot(bot)
+            dp = Dispatcher()
 
-        @dp.message()
-        async def on_message(message: Message) -> None:
-            if not message.from_user:
-                return
-            voice_file_id: Optional[str] = None
-            if media := (message.voice or message.audio or message.video_note):
-                if getattr(media, "file_size", None) and media.file_size > MAX_AUDIO_BYTES:
-                    await message.answer("⚠️ Аудиофайл слишком большой. Максимальный размер 20 МБ.")
+            @dp.message()
+            async def on_message(message: Message) -> None:
+                if not message.from_user:
                     return
-                voice_file_id = media.file_id
-                try:
-                    await bot.send_chat_action(chat_id=message.chat.id, action="record_voice")
-                except Exception:
-                    pass
-            else:
-                try:
-                    await bot.send_chat_action(chat_id=message.chat.id, action="typing")
-                except Exception:
-                    pass
+                async def _send_action_bg(chat_id_val: int, action_val: str) -> None:
+                    try:
+                        await bot.send_chat_action(chat_id=chat_id_val, action=action_val)
+                    except Exception:
+                        pass
 
-            inbound = build_inbound_safe(
-                platform="telegram",
-                platform_user_id=str(message.from_user.id),
-                chat_id=str(message.chat.id),
-                text=message.text or message.caption,
-                voice_file_id=voice_file_id,
-            )
-            if not inbound:
-                return
-            try:
-                await process_inbound_core(inbound)
-            except Exception as exc:
-                logger.error("Ошибка обработки входящего сообщения: %s", sanitize_error_msg(redact_dispatcher_secrets(exc)))
-                try:
-                    await message.answer("⚠️ Ошибка при обработке заказа. Попробуйте еще раз.")
-                except Exception:
-                    pass
+                voice_file_id: Optional[str] = None
+                if media := (message.voice or message.audio or message.video_note):
+                    if getattr(media, "file_size", None) and media.file_size > MAX_AUDIO_BYTES:
+                        await message.answer("⚠️ Аудиофайл слишком большой. Максимальный размер 20 МБ.")
+                        return
+                    voice_file_id = media.file_id
+                    spawn_background_task(_send_action_bg(message.chat.id, "record_voice"))
+                else:
+                    spawn_background_task(_send_action_bg(message.chat.id, "typing"))
 
-        @dp.callback_query()
-        async def on_callback(callback: CallbackQuery) -> None:
-            if not callback.from_user:
-                return
-            chat_id = str(callback.message.chat.id) if callback.message else str(callback.from_user.id)
-            inbound = build_inbound_safe(
-                platform="telegram",
-                platform_user_id=str(callback.from_user.id),
-                chat_id=chat_id,
-                callback_data=callback.data,
-            )
-            if inbound:
+                inbound = build_inbound_safe(
+                    platform="telegram",
+                    platform_user_id=str(message.from_user.id),
+                    chat_id=str(message.chat.id),
+                    text=message.text or message.caption,
+                    voice_file_id=voice_file_id,
+                )
+                if not inbound:
+                    return
                 try:
                     await process_inbound_core(inbound)
                 except Exception as exc:
-                    logger.error("Ошибка обработки callback: %s", sanitize_error_msg(redact_dispatcher_secrets(exc)))
-            try:
-                await callback.answer()
-            except Exception:
-                pass
+                    logger.error("Ошибка обработки входящего сообщения: %s", sanitize_error_msg(redact_dispatcher_secrets(exc)))
+                    try:
+                        await message.answer("⚠️ Ошибка при обработке заказа. Попробуйте еще раз.")
+                    except Exception:
+                        pass
 
-        logger.info("📡 Запуск Telegram Long-Polling (локальный режим без вебхука)...")
-        webapp_url = (getattr(settings, "TELEGRAM_WEBAPP_URL", "") or "").strip()
-        if webapp_url.startswith("https://"):
-            try:
-                from aiogram.types import MenuButtonWebApp, WebAppInfo
-
-                await bot.set_chat_menu_button(
-                    menu_button=MenuButtonWebApp(text="📱 Приложение", web_app=WebAppInfo(url=webapp_url))
+            @dp.callback_query()
+            async def on_callback(callback: CallbackQuery) -> None:
+                if not callback.from_user:
+                    return
+                chat_id = str(callback.message.chat.id) if callback.message else str(callback.from_user.id)
+                inbound = build_inbound_safe(
+                    platform="telegram",
+                    platform_user_id=str(callback.from_user.id),
+                    chat_id=chat_id,
+                    callback_data=callback.data,
                 )
-            except Exception as mb_err:
-                logger.warning("Не удалось установить MenuButtonWebApp: %s", sanitize_error_msg(mb_err))
-        await bot.delete_webhook(drop_pending_updates=False)
-        await dp.start_polling(bot)
-    except asyncio.CancelledError:
-        logger.info("Telegram Long-Polling остановлен.")
-    except Exception as exc:
-        logger.error("Ошибка Telegram Long-Polling: %s", redact_dispatcher_secrets(exc))
+                if inbound:
+                    try:
+                        await process_inbound_core(inbound)
+                    except Exception as exc:
+                        logger.error("Ошибка обработки callback: %s", sanitize_error_msg(redact_dispatcher_secrets(exc)))
+                try:
+                    await callback.answer()
+                except Exception:
+                    pass
+
+            logger.info("📡 Запуск Telegram Long-Polling (локальный режим без вебхука)...")
+            webapp_url = (getattr(settings, "TELEGRAM_WEBAPP_URL", "") or "").strip()
+            if webapp_url.startswith("https://"):
+                try:
+                    from aiogram.types import MenuButtonWebApp, WebAppInfo
+
+                    await bot.set_chat_menu_button(
+                        menu_button=MenuButtonWebApp(text="📱 Приложение", web_app=WebAppInfo(url=webapp_url))
+                    )
+                except Exception as mb_err:
+                    logger.warning("Не удалось установить MenuButtonWebApp: %s", sanitize_error_msg(mb_err))
+            await bot.delete_webhook(drop_pending_updates=False)
+            backoff = RETRY_SLEEP_SEC
+            await dp.start_polling(bot, handle_signals=False)
+        except asyncio.CancelledError:
+            logger.info("Telegram Long-Polling остановлен.")
+            return
+        except Exception as exc:
+            logger.error(
+                "Ошибка Telegram Long-Polling (%s), перезапуск через %.0f сек...",
+                redact_dispatcher_secrets(exc),
+                backoff,
+            )
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2.0, 30.0)
+        finally:
+            dispatcher.set_telegram_bot(None)
+            if bot is not None and getattr(bot, "session", None):
+                try:
+                    await bot.session.close()
+                except Exception:
+                    pass
 
 
 async def _delete_wa_notification_safe(client: httpx.AsyncClient, url_del: str, receipt_id: Any, *, warn: bool = True) -> None:
@@ -305,11 +343,13 @@ async def run_max_polling_bridge(token: str) -> None:
                     resp = await client.get(f"{base_url}/updates", headers=headers, params=params)
                     if resp.status_code == 200:
                         data = resp.json()
-                        marker = data.get("marker", marker)
+                        if data.get("marker") is not None:
+                            marker = data["marker"]
                         for upd in data.get("updates", []):
                             update_key = (
                                 upd.get("update_id")
                                 or upd.get("callback", {}).get("callback_id")
+                                or upd.get("message", {}).get("body", {}).get("mid")
                                 or upd.get("message", {}).get("body", {}).get("message_id")
                                 or upd.get("message", {}).get("message_id")
                             )
@@ -328,13 +368,16 @@ async def run_max_polling_bridge(token: str) -> None:
                                 body, sender = msg.get("body", {}), msg.get("sender", {})
                                 uid = str(sender.get("user_id", ""))
                                 chat_id = str(msg.get("recipient", {}).get("chat_id") or uid)
-                                voice_url = extract_max_audio_url(body.get("attachments"))
-                                if uid and (body.get("text") or voice_url):
+                                link_msg = msg.get("link", {}).get("message") if isinstance(msg.get("link"), dict) else {}
+                                link_msg = link_msg if isinstance(link_msg, dict) else {}
+                                msg_text = body.get("text") or link_msg.get("text")
+                                voice_url = extract_max_audio_url(body.get("attachments")) or extract_max_audio_url(link_msg.get("attachments"))
+                                if uid and (msg_text or voice_url):
                                     inb = build_inbound_safe(
                                         platform="max",
                                         platform_user_id=uid,
                                         chat_id=chat_id,
-                                        text=body.get("text"),
+                                        text=msg_text,
                                         voice_url=voice_url,
                                     )
                                     if inb:

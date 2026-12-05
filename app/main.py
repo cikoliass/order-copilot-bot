@@ -15,7 +15,7 @@ from app.api.gateway import (
 )
 from app.api.webapp import webapp_router
 from app.core.config import settings
-from app.core.database import engine, init_db
+from app.core.database import engine, init_db, load_products_cache
 from app.core.http import close_http_clients
 from app.core.redis_client import redis_client
 from app.core.security import FORBIDDEN_DEFAULT_SECRETS, MIN_PROD_WEBHOOK_SECRET_LEN, sanitize_error_msg
@@ -23,11 +23,18 @@ from app.services.bitrix_sync import sync_catalog_from_bitrix
 from app.services.dispatcher import close_dispatcher_sessions
 from app.services.integrations import run_outbox_worker
 from app.services.matcher import catalog_matcher
+from app.services.slang_dict import slang_dict
 from app.services.polling import (
     run_max_polling_bridge as _run_max_polling_bridge,
     run_telegram_polling_bridge as _run_telegram_polling_bridge,
     run_vk_polling_bridge as _run_vk_polling_bridge,
     run_whatsapp_polling_bridge as _run_whatsapp_polling_bridge,
+)
+from app.services.tunnel import (
+    run_tunnel_watchdog,
+    should_auto_start_tunnel,
+    start_cloudflared_tunnel,
+    stop_cloudflared_tunnel,
 )
 
 logging.basicConfig(
@@ -47,6 +54,8 @@ _tg_task: Any = None
 _vk_task: Any = None
 _wa_task: Any = None
 _max_task: Any = None
+_tunnel_task: Any = None
+_catalog_sync_task: Any = None
 
 
 def _payload_too_large_response(detail: str) -> Response:
@@ -85,7 +94,7 @@ async def _register_telegram_webhook() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    global _outbox_task, _tg_task, _vk_task, _wa_task, _max_task
+    global _outbox_task, _tg_task, _vk_task, _wa_task, _max_task, _tunnel_task, _catalog_sync_task
     logger.info("🚀 Инициализация ядра B2B HoReCa Order Co-Pilot (152-ФЗ)...")
 
     if (settings.APP_ENV or "").lower().strip() != "test":
@@ -117,20 +126,42 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         raise
 
     try:
+        await slang_dict.load_from_db()
+    except Exception as exc:
+        logger.warning("⚠️ Не удалось загрузить словарь сленга: %s", sanitize_error_msg(exc))
+
+    try:
         await redis_client.connect()
         await catalog_matcher.restore_state_from_redis()
     except Exception as exc:
         logger.warning("⚠️ Сбой при подключении к Redis: %s", sanitize_error_msg(exc))
 
     try:
-        items = await sync_catalog_from_bitrix()
-        if items:
-            catalog_matcher.reload(items)
-            logger.info("✅ Загружено %d товаров в RAM (каталог номенклатуры).", len(items))
+        cached_items = await load_products_cache()
+        if cached_items:
+            catalog_matcher.reload(cached_items)
+            logger.info("⚡ Мгновенно загружено %d товаров из SQLite-кэша в RAM.", len(cached_items))
     except Exception as exc:
-        logger.warning("⚠️ Не удалось получить каталог товаров при старте: %s", sanitize_error_msg(exc))
+        logger.warning("⚠️ Не удалось прочитать кэш каталога из SQLite: %s", sanitize_error_msg(exc))
+
+    async def _bg_catalog_sync() -> None:
+        try:
+            items = await sync_catalog_from_bitrix()
+            if items:
+                catalog_matcher.reload(items)
+                logger.info("✅ Фоновая синхронизация каталога завершена: %d товаров в RAM.", len(items))
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.warning("⚠️ Не удалось синхронизировать каталог товаров в фоне: %s", sanitize_error_msg(exc))
+
+    if (settings.APP_ENV or "").lower().strip() != "test":
+        _catalog_sync_task = asyncio.create_task(_bg_catalog_sync())
 
     _outbox_task = asyncio.create_task(run_outbox_worker())
+
+    if should_auto_start_tunnel():
+        _tunnel_task = asyncio.create_task(run_tunnel_watchdog())
 
     if settings.TELEGRAM_BOT_TOKEN:
         if settings.TELEGRAM_WEBHOOK_URL:
@@ -155,11 +186,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     yield
 
     logger.info("🛑 Завершение работы бэкенда Order Co-Pilot...")
-    tasks = [t for t in (_outbox_task, _tg_task, _vk_task, _wa_task, _max_task) if t]
+    tasks = [t for t in (_outbox_task, _tg_task, _vk_task, _wa_task, _max_task, _tunnel_task, _catalog_sync_task) if t]
     for task in tasks:
         task.cancel()
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
+    stop_cloudflared_tunnel()
 
     await wait_pending_inbound_tasks(timeout=SHUTDOWN_TASK_WAIT_SEC)
     await redis_client.close()
@@ -183,7 +215,10 @@ app = FastAPI(
     openapi_url=None if _is_production_env else "/openapi.json",
 )
 
-cors_origins = settings.ALLOWED_ORIGINS
+cors_origins = list(settings.ALLOWED_ORIGINS)
+for _demo_origin in ("http://127.0.0.1:8765", "http://localhost:8765"):
+    if _demo_origin not in cors_origins and "*" not in cors_origins:
+        cors_origins.append(_demo_origin)
 allow_wildcard = "*" in cors_origins
 app.add_middleware(
     CORSMiddleware,

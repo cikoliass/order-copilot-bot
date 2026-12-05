@@ -218,21 +218,15 @@ class IntegrationsService:
         errors: list[str] = []
         dest_upper = (destination_filter or "ALL").upper().strip()
 
-        if dest_upper in ("ALL", "1C") and not any(not str(d).startswith(B24_DOC_PREFIX) for d in docs):
-            try:
-                doc_1c = await self._send_to_1c(client_id, items, delivery_date, idempotency_key=idempotency_key)
-                docs.append(doc_1c)
-            except Exception as exc:
-                sanitized_err = _sanitize_error_msg(exc)
-                logger.warning("Сбой отправки заказа в 1С: %s", sanitized_err)
-                errors.append(f"1C: {sanitized_err}")
-
+        need_1c = dest_upper in ("ALL", "1C") and not any(not str(d).startswith(B24_DOC_PREFIX) for d in docs)
         has_completed_b24 = any(
             str(d).startswith(B24_DOC_PREFIX) and not str(d).startswith(B24_PENDING_PREFIX)
             for d in docs
         )
-        if dest_upper in ("ALL", "BITRIX24") and not has_completed_b24:
-            pending_deal_id: Optional[int] = None
+        need_b24 = dest_upper in ("ALL", "BITRIX24") and not has_completed_b24
+
+        pending_deal_id: Optional[int] = None
+        if need_b24:
             for d in list(docs):
                 if str(d).startswith(B24_PENDING_PREFIX):
                     raw_id = str(d).replace(B24_PENDING_PREFIX, "").strip()
@@ -241,21 +235,42 @@ class IntegrationsService:
                         docs.remove(d)
                     break
 
+        async def _run_1c() -> tuple[Optional[str], Optional[str]]:
+            try:
+                return await self._send_to_1c(client_id, items, delivery_date, idempotency_key=idempotency_key), None
+            except Exception as exc:
+                sanitized_err = _sanitize_error_msg(exc)
+                logger.warning("Сбой отправки заказа в 1С: %s", sanitized_err)
+                return None, f"1C: {sanitized_err}"
+
+        async def _run_b24() -> tuple[Optional[str], Optional[str]]:
             try:
                 doc_b24 = await self._send_to_bitrix24(
                     client_id, items, delivery_date, total_amount, existing_deal_id=pending_deal_id
                 )
-                if doc_b24 != B24_DISABLED_MARKER:
-                    docs.append(doc_b24)
+                return (doc_b24 if doc_b24 != B24_DISABLED_MARKER else None), None
             except BitrixProductRowsError as b24_row_err:
-                docs.append(f"{B24_PENDING_PREFIX}{b24_row_err.deal_id}")
                 sanitized_err = _sanitize_error_msg(b24_row_err)
                 logger.warning("Сделка Б24-%d создана, но товары не привязаны: %s", b24_row_err.deal_id, sanitized_err)
-                errors.append(f"Битрикс24: {sanitized_err}")
+                return f"{B24_PENDING_PREFIX}{b24_row_err.deal_id}", f"Битрикс24: {sanitized_err}"
             except Exception as exc:
                 sanitized_err = _sanitize_error_msg(exc)
                 logger.warning("Сбой отправки заказа в Битрикс24: %s", sanitized_err)
-                errors.append(f"Битрикс24: {sanitized_err}")
+                return None, f"Битрикс24: {sanitized_err}"
+
+        tasks = []
+        if need_1c:
+            tasks.append(_run_1c())
+        if need_b24:
+            tasks.append(_run_b24())
+
+        if tasks:
+            results = await asyncio.gather(*tasks)
+            for doc_res, err_res in results:
+                if doc_res:
+                    docs.append(doc_res)
+                if err_res:
+                    errors.append(err_res)
 
         return docs, errors
 

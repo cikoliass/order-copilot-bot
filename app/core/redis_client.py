@@ -11,7 +11,9 @@ from app.core.security import mask_url_credentials, sanitize_error_msg
 logger = logging.getLogger(__name__)
 
 REDIS_SOCKET_TIMEOUT_SEC = 2.0
-REDIS_RECONNECT_INTERVAL_SEC = 10.0
+REDIS_RECONNECT_TIMEOUT_SEC = 0.5
+REDIS_RECONNECT_INTERVAL_SEC = 15.0
+REDIS_MAX_RECONNECT_INTERVAL_SEC = 120.0
 DEFAULT_LOCK_TTL_SEC = 60
 DEFAULT_DRAFT_TTL_SEC = 86400
 DEFAULT_DEDUP_TTL_SEC = 300
@@ -51,24 +53,55 @@ class RedisClient:
         self._held_lock_tokens: dict[str, str] = {}
         self._use_fallback = False
         self._last_reconnect_attempt = 0.0
+        self._reconnect_interval = REDIS_RECONNECT_INTERVAL_SEC
+        self._reconnecting = False
 
     async def _try_reconnect(self) -> None:
-        """Попытка переподключения к Redis, если бот находится в fallback-режиме."""
-        if not self._use_fallback:
+        """Попытка переподключения к Redis с экспоненциальным backoff, без блокировки запросов."""
+        if not self._use_fallback or self._reconnecting:
             return
         now = time.time()
-        if now - self._last_reconnect_attempt < REDIS_RECONNECT_INTERVAL_SEC:
+        if now - self._last_reconnect_attempt < self._reconnect_interval:
             return
         self._last_reconnect_attempt = now
+        self._reconnecting = True
         try:
-            if self._redis:
-                await self._redis.ping()
-                self._use_fallback = False
-                logger.info("Подключение к Redis восстановлено: %s", mask_url_credentials(self.url))
-            else:
-                await self.connect()
-        except (RedisError, OSError) as exc:
+            probe = aioredis.from_url(
+                self.url,
+                encoding="utf-8",
+                decode_responses=True,
+                socket_timeout=REDIS_RECONNECT_TIMEOUT_SEC,
+                socket_connect_timeout=REDIS_RECONNECT_TIMEOUT_SEC,
+            )
+            try:
+                await probe.ping()
+            except Exception:
+                try:
+                    await probe.aclose()
+                except Exception:
+                    pass
+                raise
+            if self._redis is not None:
+                try:
+                    await self._redis.aclose()
+                except Exception:
+                    pass
+            self._redis = aioredis.from_url(
+                self.url,
+                encoding="utf-8",
+                decode_responses=True,
+                socket_timeout=REDIS_SOCKET_TIMEOUT_SEC,
+                socket_connect_timeout=REDIS_SOCKET_TIMEOUT_SEC,
+            )
+            await probe.aclose()
+            self._use_fallback = False
+            self._reconnect_interval = REDIS_RECONNECT_INTERVAL_SEC
+            logger.info("Подключение к Redis восстановлено: %s", mask_url_credentials(self.url))
+        except (RedisError, OSError, ValueError) as exc:
+            self._reconnect_interval = min(self._reconnect_interval * 2.0, REDIS_MAX_RECONNECT_INTERVAL_SEC)
             logger.debug("Переподключение к Redis не удалось: %s", sanitize_error_msg(exc))
+        finally:
+            self._reconnecting = False
 
     async def _get_active_redis(self) -> Optional[aioredis.Redis]:
         await self._try_reconnect()
@@ -110,9 +143,18 @@ class RedisClient:
             )
             await self._redis.ping()
             self._use_fallback = False
+            self._reconnect_interval = REDIS_RECONNECT_INTERVAL_SEC
             logger.info("Успешное подключение к Redis: %s", mask_url_credentials(self.url))
         except (RedisError, OSError, ValueError) as exc:
             self._use_fallback = True
+            self._last_reconnect_attempt = time.time()
+            self._reconnect_interval = REDIS_RECONNECT_INTERVAL_SEC
+            if self._redis is not None:
+                try:
+                    await self._redis.aclose()
+                except Exception:
+                    pass
+                self._redis = None
             logger.warning(
                 "Redis недоступен (%s). Переключение на встроенный in-memory fallback: %s",
                 mask_url_credentials(self.url),

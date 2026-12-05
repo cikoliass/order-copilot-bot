@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#f8fafc">
+  <meta name="description" content="Интерактивное демо «Ключа». Проверьте, как голосовое из Telegram и MAX превращается в заказ покупателя в 1С.">
+  <title>Интерактивное демо · Ключ</title>
+  <link rel="icon" href="assets/key.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="demo.css">
+  <link rel="stylesheet" href="media.css">
+  <script defer src="media.js"></script>
+  <script defer src="nav.js"></script>
+  <link rel="stylesheet" href="motion.css">
+  <script defer src="demo.js"></script>
+</head>
+<body class="demo-page">
+  <a href="#demo-content" class="dm-skip">К демонстрации</a>
+  <header class="site-header"><div class="wrap nav-inner">
+    <a class="brand" href="index.html" aria-label="Ключ, на главную"><span class="brand-icon" aria-hidden="true"></span>Ключ</a>
+    <nav aria-label="Навигация">
+      <a href="index.html#how">Как работает</a>
+      <a href="demo.html" class="is-active" aria-current="page">Интерактивное демо</a>
+      <a href="index.html#calculator">Калькулятор</a>
+      <a href="index.html#pricing">Тарифы</a>
+    </nav>
+    <a class="nav-cta" href="index.html#pilot">Пилот 14 дней <span aria-hidden="true">↗</span></a>
+  </div></header>
+
+  <main id="demo-content" class="dm-main">
+    <section class="dm-intro" aria-labelledby="dm-title">
+      <div>
+        <p class="eyebrow">Интерактивная песочница</p>
+        <h1 id="dm-title">Разбор заказа <span>в реальном времени</span></h1>
+      </div>
+      <p class="dm-lead">Выберите один из типовых сценариев кухни ниже, посмотрите, как AI распознаёт позиции и фасовки, и проведите черновик в 1С.</p>
+    </section>
+    <section style="max-width:1180px;margin:0 auto 24px;padding:18px 20px;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+        <strong style="font-size:.95rem;">⚡ Живой AI-разбор по вашему прайсу 1С</strong>
+        <span class="mono-badge blue">POST 127.0.0.1:8001/api/demo/parse</span>
+      </div>
+      <form id="live-demo-form" style="display:flex;gap:10px;flex-wrap:wrap;">
+        <input id="live-demo-input" type="text" placeholder="Например: на завтра 5 л газявы, 3 кг розовых томатов и 2 пачки креметте" style="flex:1;min-width:240px;height:44px;padding:0 14px;border:1px solid #cbd5e1;border-radius:8px;font-size:.94rem;" />
+        <button id="live-demo-btn" type="submit" style="height:44px;padding:0 20px;border:0;border-radius:8px;background:#091d3e;color:#fff;font-weight:700;font-size:.92rem;">Разобрать</button>
+      </form>
+      <div id="live-demo-out" style="margin-top:12px;"></div>
+    </section>
+    <script>
+      (function () {
+        const form = document.getElementById("live-demo-form");
+        const input = document.getElementById("live-demo-input");
+        const btn = document.getElementById("live-demo-btn");
+        const out = document.getElementById("live-demo-out");
+        if (!form) return;
+        form.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const text = input.value.trim();
+          if (!text) return;
+          btn.disabled = true;
+          btn.textContent = "Разбираю...";
+          out.innerHTML = '<div style="font-size:.88rem;color:#475569;">⏳ SpeechKit/YandexGPT + Matcher сверяют с прайсом...</div>';
+          try {
+            const r = await fetch("http://127.0.0.1:8001/api/demo/parse", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ text }),
+            });
+            const data = await r.json();
+            if (!r.ok) throw new Error(data.detail || "HTTP " + r.status);
+            if (!data.items || !data.items.length) {
+              out.innerHTML = '<div style="font-size:.88rem;color:#b45309;">Позиции не распознаны. Попробуйте указать товар и количество.</div>';
+              return;
+            }
+            const rows = data.items.map((it) => {
+              const icon = it.status === "RECOGNIZED" ? "🟢" : it.status === "OUT_OF_STOCK" ? "🔴" : "🟡";
+              const name = it.catalog_name || it.raw_name;
+              const hint = it.recalculation_hint ? ` <small style="color:#475569;">(${it.recalculation_hint})</small>` : "";
+              return `<div style="display:flex;justify-content:space-between;gap:12px;padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;background:#f8fafc;margin-bottom:6px;font-size:.9rem;">
+                <div><strong>${icon} ${name}</strong>${hint}<div style="font-family:monospace;font-size:.76rem;color:#64748b;">${it.sku_id || "NOT_FOUND"} · ${it.final_quantity} ${it.base_unit} × ${it.price} ₽</div></div>
+                <strong style="font-family:monospace;white-space:nowrap;">${Number(it.total_sum || 0).toLocaleString("ru-RU")} ₽</strong>
+              </div>`;
+            }).join("");
+            out.innerHTML = rows + `<div style="display:flex;justify-content:space-between;padding-top:8px;border-top:1px solid #e2e8f0;font-weight:800;"><span>Итого по заявке</span><span style="font-family:monospace;">${Number(data.total_amount || 0).toLocaleString("ru-RU")} ₽</span></div>`;
+          } catch (err) {
+            out.innerHTML = '<div style="font-size:.86rem;color:#b91c1c;">Не удалось подключиться к локальному бэкенду (127.0.0.1:8001). Убедитесь, что запущен run_all.bat.</div>';
+          } finally {
+            btn.disabled = false;
+            btn.textContent = "Разобрать";
+          }
+        });
+      })();
+    </script>
+    <div id="demo-view"></div>
+    <noscript>Включите JavaScript для работы демонстрации.</noscript>
+  </main>
+
+  <footer class="home-footer" id="credits"><div class="wrap">
+    <a class="brand" href="index.html" aria-label="Ключ, на главную"><span class="brand-icon" aria-hidden="true"></span>Ключ</a>
+    <div class="footer-links">
+      <a href="index.html">На главную</a>
+      <a href="index.html#calculator">Калькулятор</a>
+      <a href="index.html#pricing">Тарифы</a>
+    </div>
+    <small>© 2026 Ключ Закупки</small>
+  </div></footer>
+</body>
+</html>

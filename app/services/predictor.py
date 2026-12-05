@@ -221,5 +221,40 @@ class OrderPredictor:
 
         return missing
 
+    async def detect_volume_anomalies(
+        self,
+        session_id: str,
+        items: list[MatchedItem],
+        *,
+        multiplier: float = 3.0,
+        allowed_user_ids: Optional[set[str]] = None,
+    ) -> list[MatchedItem]:
+        """Подсвечивает аномалии объёма (например 15 л вместо обычных 1.5 л) по истории ресторана."""
+        if not items:
+            return items
+        if allowed_user_ids is not None:
+            history = await get_user_order_history(
+                session_id, limit=PREDICT_HISTORY_LIMIT, allowed_user_ids=allowed_user_ids
+            )
+        else:
+            history = await get_user_order_history(session_id, limit=PREDICT_HISTORY_LIMIT)
+        if not history:
+            return items
+
+        sku_stats = _aggregate_order_history(history)
+        for it in items:
+            if not it.sku_id or it.status == MatchStatus.OUT_OF_STOCK or it.quantity_invalid:
+                continue
+            info = sku_stats.get(it.sku_id)
+            if not info or len(info["quantities"]) < 2:
+                continue
+            med = round(float(median(info["quantities"])), 2)
+            if med > 0 and it.final_quantity >= med * multiplier:
+                it.status = MatchStatus.NEEDS_REVIEW
+                it.recalculation_hint = f"Обычно берёте {med:g} {it.base_unit} — точно {it.final_quantity:g} {it.base_unit}?"
+                it.suggested_pack_quantity = med
+                it.pack_warning = f"Аномальный объём (обычно {med:g} {it.base_unit})"
+        return items
+
 
 order_predictor = OrderPredictor()

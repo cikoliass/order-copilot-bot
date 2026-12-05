@@ -1,0 +1,98 @@
+<section class="biz-section" id="calculator" aria-labelledby="calc-heading">
+  <div class="wrap">
+    <p class="eyebrow">Экономика</p>
+    <h2 class="biz-title" id="calc-heading">Сколько времени<br>вернётся команде?</h2>
+    <div class="calc-layout">
+      <form class="calc-inputs" id="cost-inputs" aria-label="Параметры расчёта">
+        <div class="calc-field">
+          <label for="order-count">Заказов в месяц</label><output for="order-count" id="order-value">3 500</output>
+          <input id="order-count" type="range" min="300" max="15000" step="100" value="3500">
+          <div class="calc-limits" aria-hidden="true"><span>300</span><span>15 000</span></div>
+        </div>
+        <div class="calc-field">
+          <label for="order-minutes">Ввод одного заказа</label><output for="order-minutes" id="minute-value">6 мин</output>
+          <input id="order-minutes" type="range" min="4" max="10" step="0.5" value="6">
+          <div class="calc-limits" aria-hidden="true"><span>4 мин</span><span>10 мин</span></div>
+        </div>
+        <div class="calc-field">
+          <label for="operator-salary">Оператору на руки в месяц</label><output for="operator-salary" id="salary-value">90 000 ₽</output>
+          <input id="operator-salary" type="range" min="70000" max="110000" step="1000" value="90000">
+          <div class="calc-limits" aria-hidden="true"><span>70 000 ₽</span><span>110 000 ₽</span></div>
+        </div>
+        <label class="calc-select" for="needed-plan">Какие функции нужны?
+          <select id="needed-plan">
+            <option value="0">Один канал, голос и текст</option>
+            <option value="1" selected>Оба мессенджера, остатки и проверка объёма</option>
+            <option value="2">Несколько складов или юрлиц</option>
+          </select>
+        </label>
+      </form>
+      <div class="calc-result" aria-live="polite" aria-atomic="true">
+        <p class="calc-caption">Высвобождённое время команды за месяц</p>
+        <p class="calc-hours"><span id="hours-saved">245</span> <small>ч</small></p>
+        <dl class="calc-ledger">
+          <div><dt>Оценка стоимости этого времени</dt><dd id="gross-saving">187 494 ₽</dd></div>
+          <div><dt id="tariff-label">Тариф «Бизнес»</dt><dd id="tariff-cost">45 000 ₽</dd></div>
+          <div class="calc-total"><dt>После оплаты тарифа</dt><dd id="net-saving">142 494 ₽</dd></div>
+        </dl>
+        <p class="calc-payback" id="payback-time">Окупаемость подключения — около 17 дней.</p>
+        <p class="calc-payback" id="roi-value">Стоимость высвобожденного времени — 4,17 цены тарифа.</p>
+      </div>
+    </div>
+    <p class="model-note">Расчёт предполагает, что 70% времени ручного ввода можно вернуть команде. Пилот покажет фактическую долю.</p>
+    <p class="model-note">Для демо выбираем самый доступный тариф с нужными функциями. Каждая начатая тысяча заказов сверх лимита стоит 5 000 ₽. При равной цене берём старший тариф.</p>
+    <details class="calc-method"><summary>Как устроен расчёт</summary>
+      <p>За основу взяты 176 рабочих часов в месяц, коэффициенты 0,87 и 1,302 для пересчёта зарплаты в затраты работодателя. Это оценка стоимости высвобожденного времени. Фактический эффект измеряется на пилоте.</p>
+      <p id="subscription-share">Доля подписки в пересчёте на один заказ — 12,86 ₽.</p>
+      <p>Окупаемость в месяцах равна стоимости подключения (80 000 ₽), делённой на оценку стоимости времени после оплаты тарифа. Для пересчёта в дни принимаем месяц за 30 дней.</p>
+    </details>
+  </div>
+</section>
+
+<section class="biz-section tariff-section" id="pricing" aria-labelledby="tariff-heading">
+  <div class="wrap">
+    <p class="eyebrow">Тарифы</p>
+    <h2 class="biz-title" id="tariff-heading">От одного канала<br>до нескольких складов.</h2>
+    <div class="tariff-list">
+      <article class="tariff-row">
+        <div><h3>Старт</h3><p class="tariff-limit">До 1 500 заказов в месяц</p></div>
+        <p class="tariff-desc">MAX или Telegram. Голос и текст, подбор товаров и фасовок, выгрузка черновика заказа.</p>
+        <p class="tariff-price">35 000 ₽<small>в месяц</small></p>
+      </article>
+      <article class="tariff-row tariff-business">
+        <div><h3>Бизнес</h3><p class="tariff-limit">До 3 500 заказов в месяц</p></div>
+        <p class="tariff-desc">Всё из «Старта», плюс оба мессенджера и почта. Проверка остатков и необычных объёмов, подсказки по регулярным позициям.</p>
+        <p class="tariff-price">45 000 ₽<small>в месяц</small></p>
+      </article>
+      <article class="tariff-row">
+        <div><h3>Про</h3><p class="tariff-limit">До 15 000 заказов в месяц</p></div>
+        <p class="tariff-desc">Всё из «Бизнеса», плюс несколько складов и юрлиц, словарь сети, выделенный контур и приоритетная поддержка.</p>
+        <p class="tariff-price">80 000 ₽<small>в месяц</small></p>
+      </article>
+    </div>
+    <p class="tariff-terms">Подключение к 1С и настройка прайса — 80 000 ₽ однократно после пилота, если решите продолжить. Пилот на 14 дней — 0 ₽.</p>
+  </div>
+</section>
+
+<section class="biz-section pilot-section" id="pilot" aria-labelledby="pilot-heading">
+  <div class="wrap pilot-layout">
+    <div class="pilot-copy">
+      <p class="eyebrow">Пилот · 14 дней · 0 ₽</p>
+      <h2 class="biz-title" id="pilot-heading">Проверим на<br>вашем прайсе.</h2>
+      <p class="pilot-lead">Вы передаёте образец прайса и несколько типичных заказов. За 14 дней разбираем их с вашим оператором в тестовой базе. Сравниваем время ввода до и после, считаем долю строк без правок и показываем, где возникают ошибки.</p>
+      <div class="pilot-messengers" id="live-bots" hidden aria-label="Демо в мессенджерах"></div>
+    </div>
+    <form id="pilot-form" class="pilot-form" novalidate>
+      <div class="pilot-fields">
+        <label>Имя<input name="name" required maxlength="80" autocomplete="given-name" placeholder="Как к вам обращаться"></label>
+        <label>Компания<input name="company" required maxlength="160" autocomplete="organization" placeholder="Название компании"></label>
+        <label>Телефон или Telegram<input name="contact" required maxlength="100" autocomplete="off" placeholder="+7… или @username"></label>
+        <label>Заказов в день <small>по желанию</small><input name="dailyOrders" type="number" min="1" max="100000" step="1" inputmode="numeric" placeholder="Например, 100"></label>
+      </div>
+      <p class="pilot-note" id="pilot-note">Можно скачать заполненную заявку и передать её команде проекта.</p>
+      <button class="pilot-submit" type="submit" id="pilot-submit">Скачать заявку</button>
+      <p id="pilot-status" class="pilot-status" role="status"></p>
+      <noscript><p>Для заполнения формы включите JavaScript.</p></noscript>
+    </form>
+  </div>
+</section>

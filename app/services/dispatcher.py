@@ -56,15 +56,15 @@ _tg_bot: Any = None
 
 
 def create_telegram_bot(token: str) -> Any:
-    """Создает экземпляр aiogram Bot с защитой сокетов."""
+    """Создает экземпляр aiogram Bot с пулом соединений HTTP Keep-Alive."""
     from aiogram import Bot
     from aiogram.client.session.aiohttp import AiohttpSession
 
     proxy = getattr(settings, "TELEGRAM_PROXY", None)
     session = AiohttpSession(proxy=proxy) if proxy else AiohttpSession()
-    session._connector_init["force_close"] = True
-    if sys.version_info < (3, 13):
-        session._connector_init["enable_cleanup_closed"] = True
+    session._connector_init["force_close"] = False
+    session._connector_init["keepalive_timeout"] = 30.0
+    session._connector_init["limit"] = 32
     return Bot(token=token, session=session)
 
 
@@ -81,9 +81,11 @@ def get_telegram_bot() -> Any:
 async def close_dispatcher_sessions() -> None:
     """Безопасное закрытие HTTP-сессий диспетчера при остановке приложения."""
     global _tg_bot
-    if _tg_bot and hasattr(_tg_bot, "session") and _tg_bot.session:
+    bot = _tg_bot
+    _tg_bot = None
+    if bot and hasattr(bot, "session") and bot.session:
         try:
-            await _tg_bot.session.close()
+            await bot.session.close()
         except Exception as exc:
             logger.warning("Ошибка закрытия сессии Telegram Bot: %s", sanitize_error_msg(exc))
 
@@ -211,18 +213,30 @@ class OmnichannelDispatcher:
         text: str,
         buttons: Optional[list[list[Any]]] = None,
     ) -> bool:
-        """Обновляет существующее сообщение в Telegram (для интерактивного таймера отмены)."""
+        """Обновляет существующее сообщение в Telegram (в т.ч. кнопки с WebApp и стилями)."""
         bot = get_telegram_bot()
         if not bot or not message_id:
             return False
-        from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+        from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 
         reply_markup = None
         if buttons:
-            reply_markup = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text=b.text, callback_data=b.payload) for b in row]
-                for row in buttons
-            ])
+            tg_rows: list[list[InlineKeyboardButton]] = []
+            for row in buttons:
+                tg_row: list[InlineKeyboardButton] = []
+                for b in row:
+                    btn_kwargs: dict[str, Any] = {"text": b.text}
+                    if getattr(b, "style", None):
+                        btn_kwargs["style"] = b.style
+                    if getattr(b, "web_app_url", None):
+                        btn_kwargs["web_app"] = WebAppInfo(url=b.web_app_url)
+                    else:
+                        btn_kwargs["callback_data"] = b.payload
+                    tg_row.append(InlineKeyboardButton(**btn_kwargs))
+                if tg_row:
+                    tg_rows.append(tg_row)
+            if tg_rows:
+                reply_markup = InlineKeyboardMarkup(inline_keyboard=tg_rows)
         target_chat_id: int | str = int(chat_id) if chat_id.lstrip("-").isdigit() else chat_id
         try:
             await bot.edit_message_text(
@@ -235,6 +249,27 @@ class OmnichannelDispatcher:
             return True
         except Exception:
             return False
+
+    async def clear_reply_markup(self, platform: str, chat_id: str, message_id: Any) -> bool:
+        """Снимает устаревшую инлайн-клавиатуру со старого сообщения со сводкой."""
+        if not message_id:
+            return False
+        plat = platform.lower().strip()
+        if plat == "telegram":
+            bot = get_telegram_bot()
+            if not bot:
+                return False
+            target_chat_id: int | str = int(chat_id) if str(chat_id).lstrip("-").isdigit() else chat_id
+            try:
+                await bot.edit_message_reply_markup(
+                    chat_id=target_chat_id,
+                    message_id=int(message_id),
+                    reply_markup=None,
+                )
+                return True
+            except Exception:
+                return False
+        return False
 
     async def _send_vk(self, msg: OutboundMessage) -> bool:
         token = settings.VK_GROUP_TOKEN
@@ -346,17 +381,25 @@ class OmnichannelDispatcher:
             logger.warning("MAX_BOT_TOKEN не задан. Сообщение не отправлено в MAX.")
             return False
 
-        raw_base = settings.MAX_API_BASE_URL or "https://platform-api2.max.ru"
-        base_url = "https://platform-api2.max.ru" if "max-chat.ru" in raw_base else raw_base.rstrip("/")
+        raw_base = settings.MAX_API_BASE_URL or "https://platform-api.max.ru"
+        base_url = "https://platform-api.max.ru" if "max-chat.ru" in raw_base else raw_base.rstrip("/")
         headers = {"Authorization": token, "Content-Type": "application/json"}
         payload: dict[str, Any] = {"text": clean_text_for_vk(msg.text)}
 
         if msg.buttons:
             max_btns = [
-                [{"type": "callback", "text": b.text, "payload": b.payload or b.text} for b in row]
+                row_btns
                 for row in msg.buttons
+                if (
+                    row_btns := [
+                        {"type": "callback", "text": b.text, "payload": b.payload or b.text}
+                        for b in row
+                        if not getattr(b, "web_app_url", None)
+                    ]
+                )
             ]
-            payload["attachments"] = [{"type": "inline_keyboard", "payload": {"buttons": max_btns}}]
+            if max_btns:
+                payload["attachments"] = [{"type": "inline_keyboard", "payload": {"buttons": max_btns}}]
 
         client = get_http_client(timeout=DISPATCH_HTTP_TIMEOUT_SEC)
         cid = str(msg.chat_id).strip()
@@ -371,6 +414,11 @@ class OmnichannelDispatcher:
             )
             last_resp = resp
             if resp.status_code in (200, 201):
+                try:
+                    mid = resp.json().get("message", {}).get("body", {}).get("mid")
+                    self.last_max_message_id = str(mid) if mid else None
+                except Exception:
+                    self.last_max_message_id = None
                 return True
             if resp.status_code not in (400, 404):
                 break
@@ -382,6 +430,78 @@ class OmnichannelDispatcher:
                 last_resp.status_code,
                 _redact_dispatcher_secrets(last_resp.text),
             )
+        return False
+
+    async def edit_max_message(
+        self,
+        message_id: str,
+        text: str,
+        buttons: Optional[list[list[Any]]] = None,
+    ) -> bool:
+        """Обновляет существующее сообщение в MAX (замена индикатора ожидания на карточку заказа)."""
+        token = settings.MAX_BOT_TOKEN
+        if not token or not message_id:
+            return False
+        raw_base = settings.MAX_API_BASE_URL or "https://platform-api.max.ru"
+        base_url = "https://platform-api.max.ru" if "max-chat.ru" in raw_base else raw_base.rstrip("/")
+        headers = {"Authorization": token, "Content-Type": "application/json"}
+        payload: dict[str, Any] = {"text": clean_text_for_vk(text)}
+        if buttons:
+            max_btns = [
+                row_btns
+                for row in buttons
+                if (
+                    row_btns := [
+                        {"type": "callback", "text": b.text, "payload": b.payload or b.text}
+                        for b in row
+                        if not getattr(b, "web_app_url", None)
+                    ]
+                )
+            ]
+            if max_btns:
+                payload["attachments"] = [{"type": "inline_keyboard", "payload": {"buttons": max_btns}}]
+        try:
+            client = get_http_client(timeout=DISPATCH_HTTP_TIMEOUT_SEC)
+            resp = await client.put(
+                f"{base_url}/messages",
+                params={"message_id": message_id},
+                json=payload,
+                headers=headers,
+                timeout=DISPATCH_HTTP_TIMEOUT_SEC,
+            )
+            return resp.status_code in (200, 201)
+        except Exception:
+            return False
+
+    async def delete_message(self, platform: str, chat_id: str, message_id: Any) -> bool:
+        """Удаляет временное служебное сообщение-подсказку, чтобы не засорять чат."""
+        if not message_id:
+            return False
+        plat = platform.lower().strip()
+        if plat == "telegram":
+            bot = get_telegram_bot()
+            if not bot:
+                return False
+            target_chat_id: int | str = int(chat_id) if str(chat_id).lstrip("-").isdigit() else chat_id
+            try:
+                await bot.delete_message(chat_id=target_chat_id, message_id=int(message_id))
+                return True
+            except Exception:
+                return False
+        if plat == "max" and settings.MAX_BOT_TOKEN:
+            raw_base = settings.MAX_API_BASE_URL or "https://platform-api.max.ru"
+            base_url = "https://platform-api.max.ru" if "max-chat.ru" in raw_base else raw_base.rstrip("/")
+            try:
+                client = get_http_client(timeout=DISPATCH_HTTP_TIMEOUT_SEC)
+                resp = await client.delete(
+                    f"{base_url}/messages",
+                    params={"message_id": str(message_id)},
+                    headers={"Authorization": settings.MAX_BOT_TOKEN},
+                    timeout=DISPATCH_HTTP_TIMEOUT_SEC,
+                )
+                return resp.status_code in (200, 204)
+            except Exception:
+                return False
         return False
 
 

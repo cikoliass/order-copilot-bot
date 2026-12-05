@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     )
 
     # Core System
+    APP_TITLE: str = Field(default="Ключ Закупки", description="Продуктовое название сервиса в боте, Mini App и демо")
     APP_ENV: str = Field(default="production", description="Окружение приложения (production/development)")
     APP_PORT: int = Field(default=8001, description="Порт входящего шлюза FastAPI")
     APP_HOST: str = Field(default="127.0.0.1", description="Хост входящего шлюза FastAPI")

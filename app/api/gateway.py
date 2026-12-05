@@ -363,7 +363,7 @@ async def whatsapp_webhook(request: Request) -> dict[str, str]:
 @router.post("/max")
 async def max_webhook(request: Request) -> dict[str, str]:
     """Вебхук корпоративного мессенджера MAX с поддержкой событийного/прямого формата и дедупликацией."""
-    verify_webhook_auth(request, expected_secret=settings.MAX_WEBHOOK_SECRET)
+    verify_webhook_auth(request, secret_header_name="X-Max-Bot-Api-Secret", expected_secret=settings.MAX_WEBHOOK_SECRET)
     data = await _parse_json_dict(request)
 
     msg_obj = data.get("message") if isinstance(data.get("message"), dict) else {}
@@ -374,6 +374,7 @@ async def max_webhook(request: Request) -> dict[str, str]:
         or data.get("message_id")
         or data.get("callback_id")
         or cb_obj.get("callback_id")
+        or body_obj.get("mid")
         or body_obj.get("message_id")
     )
     if update_key and await _is_duplicate_update_async(f"max:{update_key}"):
@@ -382,7 +383,14 @@ async def max_webhook(request: Request) -> dict[str, str]:
     uid, chat_id, text, voice_url, callback_data = "", "", None, None, None
     u_type = data.get("update_type")
 
-    if u_type == "message_created":
+    if u_type == "bot_started":
+        user_obj = data.get("user") if isinstance(data.get("user"), dict) else {}
+        uid = str(user_obj.get("user_id") or data.get("chat_id") or "").strip()
+        if not uid:
+            return {"status": "error", "message": "Missing bot_started user_id"}
+        chat_id = str(data.get("chat_id") or uid).strip()
+        text = "/start"
+    elif u_type == "message_created":
         sender = msg_obj.get("sender") if isinstance(msg_obj.get("sender"), dict) else {}
         uid = str(sender.get("user_id") or msg_obj.get("sender_id") or "").strip()
         if not uid:
@@ -390,8 +398,10 @@ async def max_webhook(request: Request) -> dict[str, str]:
             return {"status": "error", "message": "Missing sender user_id"}
         recipient_obj = msg_obj.get("recipient") if isinstance(msg_obj.get("recipient"), dict) else {}
         chat_id = str(recipient_obj.get("chat_id") or uid).strip()
-        text = body_obj.get("text")
-        voice_url = extract_max_audio_url(body_obj.get("attachments"))
+        link_msg = msg_obj.get("link", {}).get("message") if isinstance(msg_obj.get("link"), dict) else {}
+        link_msg = link_msg if isinstance(link_msg, dict) else {}
+        text = body_obj.get("text") or link_msg.get("text")
+        voice_url = extract_max_audio_url(body_obj.get("attachments")) or extract_max_audio_url(link_msg.get("attachments"))
     elif u_type == "message_callback":
         cb = data.get("callback") if isinstance(data.get("callback"), dict) else {}
         user_obj = cb.get("user") if isinstance(cb.get("user"), dict) else {}
@@ -403,6 +413,24 @@ async def max_webhook(request: Request) -> dict[str, str]:
         recipient_obj = cb_msg.get("recipient") if isinstance(cb_msg.get("recipient"), dict) else {}
         chat_id = str(recipient_obj.get("chat_id") or uid)
         callback_data = str(cb.get("payload") or "")
+        if cb_id := cb.get("callback_id"):
+            async def _ack_max_cb(cid_val: str) -> None:
+                if not settings.MAX_BOT_TOKEN:
+                    return
+                api_base = (settings.MAX_API_BASE_URL or "https://platform-api.max.ru").rstrip("/")
+                try:
+                    client = get_http_client(timeout=_ACK_HTTP_TIMEOUT_SEC)
+                    await client.post(
+                        f"{api_base}/answers",
+                        params={"callback_id": cid_val},
+                        headers={"Authorization": settings.MAX_BOT_TOKEN},
+                        json={"notification": "Обрабатываю..."},
+                        timeout=_ACK_HTTP_TIMEOUT_SEC,
+                    )
+                except httpx.HTTPError:
+                    pass
+
+            spawn_background_task(_ack_max_cb(str(cb_id)))
     else:
         uid = str(data.get("user_id") or data.get("sender_id") or "").strip()
         if not uid or uid == "default_user":

@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
+  <meta name="description" content="Ключ превращает голосовые и текстовые заказы с кухни из Telegram и MAX в готовые документы 1С и сделки Битрикс24 за 15–30 секунд.">
+  <title>Ключ — заказы с кухни из Telegram и MAX в 1С</title>
+  <link rel="icon" href="assets/key.svg" type="image/svg+xml">
+  <link rel="preload" href="assets/manrope-cyr.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="business.css">
+  <link rel="stylesheet" href="media.css">
+  <script src="media.js" defer></script>
+  <link rel="stylesheet" href="motion.css">
+  <script src="home.js" defer></script>
+  <script src="nav.js" defer></script>
+  <script src="config.js" defer></script>
+  <script src="business.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Перейти к содержанию</a>
+  <header class="site-header"><div class="wrap nav-inner">
+    <a class="brand" href="index.html" aria-label="Ключ, на главную"><span class="brand-icon" aria-hidden="true"></span>Ключ</a>
+    <nav aria-label="Навигация">
+      <a href="#features">Возможности</a>
+      <a href="#how">Как работает</a>
+      <a href="demo.html">Интерактивное демо</a>
+      <a href="#calculator">Калькулятор</a>
+      <a href="#pricing">Тарифы</a>
+    </nav>
+    <a class="nav-cta" href="#pilot">Пилот 14 дней <span aria-hidden="true">↗</span></a>
+  </div></header>
+
+  <main id="main">
+    <section class="hero" aria-labelledby="hero-title"><div class="wrap hero-layout">
+      <div class="hero-copy">
+        <p class="eyebrow">AI Order Co-Pilot · HoReCa · 152-ФЗ РФ</p>
+        <h1 id="hero-title">Заказы с кухни из чата — <span>в 1С за 15–30 сек</span></h1>
+        <p class="hero-desc">Повар диктует голосовое или пишет в Telegram и MAX на привычном сленге. «Ключ» находит SKU в вашем прайсе, пересчитывает фасовки, ловит аномалии объёма и проводит документ в 1С и Битрикс24.</p>
+        <div class="hero-actions">
+          <a class="home-action" href="demo.html">Открыть демо-стенд <span aria-hidden="true">→</span></a>
+          <a class="secondary-action" href="#calculator">Рассчитать окупаемость</a>
+        </div>
+        <div class="hero-metrics" aria-label="Ключевые метрики">
+          <div class="hero-metric">
+            <strong>15–30 сек</strong>
+            <span>от голосового до 1С</span>
+          </div>
+          <div class="hero-metric">
+            <strong>4 канала</strong>
+            <span>TG · MAX · VK · WA</span>
+          </div>
+          <div class="hero-metric">
+            <strong>16 ч .cfe</strong>
+            <span>без снятия 1С с поддержки</span>
+          </div>
+        </div>
+      </div>
+
+      <figure class="hero-art" aria-label="Схема трансформации: голосовое из MAX/Telegram в проведённый документ 1С">
+        <div class="hero-card-in">
+          <div class="hero-card-head">
+            <span class="mono-badge blue">MAX / Telegram · Голосовое</span>
+            <time>23:47</time>
+          </div>
+          <p class="hero-quote">«На завтра: 3 кг розовых томатов и две пачки креметте»</p>
+          <div class="hero-wave" aria-hidden="true">
+            <span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+          </div>
+        </div>
+
+        <div class="hero-arrow" aria-hidden="true">↓ SpeechKit + Matcher + 1C OData · 4.2s</div>
+
+        <div class="hero-card-out">
+          <div class="hero-card-head">
+            <span class="mono-badge">1С · Заказ клиента</span>
+            <span class="mono-badge green">Проведён .cfe</span>
+          </div>
+          <div class="hero-rows">
+            <div class="hero-row">
+              <div>
+                <strong>Томаты розовые свежие 1кг</strong>
+                <small>SKU-101 · 3 кг × 280 ₽</small>
+              </div>
+              <b>840 ₽</b>
+            </div>
+            <div class="hero-row">
+              <div>
+                <strong>Сыр творожный Cremette Professional</strong>
+                <small>SKU-2089 · 2 пач × 2 кг = 4 кг × 1 200 ₽</small>
+              </div>
+              <b>4 800 ₽</b>
+            </div>
+          </div>
+          <div class="hero-total">
+            <span>Итого по документу</span>
+            <strong>5 640 ₽</strong>
+          </div>
+        </div>
+      </figure>
+    </div></section>
+
+    <section class="bento-section" id="features" aria-labelledby="bento-title"><div class="wrap">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">Архитектура и преимущества</p>
+          <h2 id="bento-title">Сделано под реальную кухню и учёт 1С</h2>
+        </div>
+        <p class="body">Без ломки типовых конфигураций 1С, без обучения поваров новым приложениям и без утечки данных за пределы РФ.</p>
+      </div>
+      <div class="bento-grid">
+        <article class="bento-card bento-wide dark">
+          <div>
+            <h3>Подключение к 1С без снятия с поддержки</h3>
+            <p>Работает через стандартный OData REST API или лёгкое расширение. Никаких доработок типовой конфигурации 1С:УТ / 1С:Fresh.</p>
+          </div>
+          <div class="bento-widget">
+            <span>1С .cfe — установка 16 ч без снятия с поддержки</span>
+            <span class="mono-badge green">OData Ready</span>
+          </div>
+        </article>
+
+        <article class="bento-card bento-wide">
+          <div>
+            <h3>Перехват ошибок объёма до отгрузки</h3>
+            <p>Сравнивает заявку с историей ресторана и подсвечивает нетипичный объём, чтобы не привезти 15 литров масла вместо 1.5.</p>
+          </div>
+          <div class="bento-widget">
+            <span>Масло оливковое Extra Virgin</span>
+            <span><span class="mono-badge red">15 л</span> → <span class="mono-badge green">1.5 л</span></span>
+          </div>
+        </article>
+
+        <article class="bento-card">
+          <div>
+            <h3>«Обычно берёте» в 1 клик</h3>
+            <p>Напоминает повару регулярные позиции, которые он обычно берёт, но забыл продиктовать.</p>
+          </div>
+          <div class="bento-widget">
+            <span class="mono-badge blue">Обычно берёте: +3 позиции</span>
+          </div>
+        </article>
+
+        <article class="bento-card">
+          <div>
+            <h3>Защита от подмены сортов</h3>
+            <p>Жёсткий контроль модификаторов: квашеная капуста никогда не подменится на цветную.</p>
+          </div>
+          <div class="bento-widget">
+            <span class="mono-badge amber">квашеная ≠ цветная</span>
+          </div>
+        </article>
+
+        <article class="bento-card">
+          <div>
+            <h3>Стоп-лист и автоаналоги</h3>
+            <p>Если позиции нет на складе 1С, бот сразу предлагает доступный аналог с ценой.</p>
+          </div>
+          <div class="bento-widget">
+            <span class="mono-badge red">0 шт</span> → <span class="mono-badge green">Petmol 33%</span>
+          </div>
+        </article>
+
+        <article class="bento-card">
+          <div>
+            <h3>Суверенный стек 152-ФЗ</h3>
+            <p>Голос и текст обрабатываются в Yandex Cloud (РФ), транзакционный Outbox защищает от сбоев сети.</p>
+          </div>
+          <div class="bento-widget">
+            <span class="mono-badge">Yandex Cloud · Outbox</span>
+          </div>
+        </article>
+      </div>
+    </div></section>
+
+    <section class="how wrap" id="how" aria-labelledby="how-title">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">Как это работает</p>
+          <h2 id="how-title">От голосового с кухни до документа в 1С за 4 шага</h2>
+        </div>
+        <p class="body">Повару не нужно менять привычки. Оператору не нужно расшифровывать аудио и вручную набивать строки в 1С.</p>
+      </div>
+      <div id="story-view"></div>
+    </section>
+
+    <div id="commercial-view"></div>
+
+    <section class="biz-section pilot-section" id="pilot" aria-labelledby="pilot-heading">
+      <div class="wrap pilot-layout">
+        <div class="pilot-copy">
+          <p class="eyebrow">Бесплатный пилот · 14 дней · 0 ₽</p>
+          <h2 class="biz-title" id="pilot-heading">Проверим на вашем прайсе и реальных заказах</h2>
+          <p class="pilot-lead">Загрузим ваш прайс-лист и проведём 14-дневный пилот на реальных заявках поваров. Замерим скорость ввода до и после, процент строк без правок и покажем реальную экономию.</p>
+          <div class="pilot-messengers" id="live-bots" hidden aria-label="Демо в мессенджерах"></div>
+        </div>
+        <form id="pilot-form" class="pilot-form" novalidate>
+          <div class="pilot-fields">
+            <label>Имя<input name="name" required maxlength="80" autocomplete="given-name" placeholder="Как к вам обращаться"></label>
+            <label>Компания<input name="company" required maxlength="160" autocomplete="organization" placeholder="Название компании"></label>
+            <label>Телефон или Telegram<input name="contact" required maxlength="100" autocomplete="off" placeholder="+7… или @username"></label>
+            <label>Заказов в день <small>(необязательно)</small><input name="dailyOrders" type="number" min="1" max="100000" step="1" inputmode="numeric" placeholder="Например, 100"></label>
+          </div>
+          <p class="pilot-note" id="pilot-note">Заявка сохраняется мгновенно. Свяжемся в Telegram или по телефону в течение дня.</p>
+          <button class="pilot-submit" type="submit" id="pilot-submit">Записаться на пилот</button>
+          <p id="pilot-status" class="pilot-status" role="status"></p>
+          <noscript><p>Для отправки формы включите JavaScript.</p></noscript>
+        </form>
+      </div>
+    </section>
+  </main>
+
+  <footer class="home-footer" id="credits"><div class="wrap">
+    <a class="brand" href="index.html" aria-label="Ключ, на главную"><span class="brand-icon" aria-hidden="true"></span>Ключ</a>
+    <div class="footer-links">
+      <a href="#features">Возможности</a>
+      <a href="#how">Как работает</a>
+      <a href="demo.html">Интерактивное демо</a>
+      <a href="#calculator">Калькулятор</a>
+      <a href="#pricing">Тарифы</a>
+    </div>
+    <small>© 2026 Ключ · B2B HoReCa Order Co-Pilot</small>
+  </div></footer>
+</body>
+</html>

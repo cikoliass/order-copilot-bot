@@ -1,18 +1,20 @@
+import asyncio
 import csv
 import logging
 import math
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 import httpx
 from app.core.config import BASE_DIR, settings
+from app.core.database import save_products_cache
 from app.core.http import get_http_client
 from app.core.security import sanitize_error_msg
 from app.services.schemas import DEFAULT_STOCK_QUANTITY
 
 logger = logging.getLogger(__name__)
 
-MAX_BITRIX_PAGES = 100
+MAX_BITRIX_PAGES = 200
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _PACK_RATE_RE = re.compile(r"1\s*([а-яА-Яa-zA-Z/]+)\s*=\s*(\d+(?:[.,]\d+)?)")
@@ -200,6 +202,136 @@ async def _fetch_bitrix_products(bitrix_url: str) -> list[dict[str, Any]]:
     return products
 
 
+_SYNTHETIC_SUFFIX_RE = re.compile(r"#\d+\s*$")
+_WEIGHT_CATEGORY_KEYWORDS: tuple[str, ...] = (
+    "капуста", "виноград", "картофель", "томат", "помидор", "огурец", "огурцы",
+    "морковь", "лук", "яблок", "банан", "перец", "баклажан", "кабачок", "зелень",
+    "шампиньон", "гриб", "груш", "апельсин", "лимон", "мандарин", "чеснок",
+    "свекл", "мясо", "говядин", "свинин", "куриц", "филе", "лосось", "семга",
+    "сёмга", "рыб", "сыр", "мука", "сахар", "крупа", "рис", "гречк", "макарон",
+    "фри",
+)
+_LIQUID_CATEGORY_KEYWORDS: tuple[str, ...] = (
+    "масло растительное", "масло подсолнечное", "масло оливковое", "молоко",
+    "сливки", "сок", "вода", "кола", "напиток", "сироп", "уксус", "соус",
+    "лимонад", "кефир", "ряженка", "морс",
+)
+_LIQUID_WHOLE_WORD_RE = re.compile(
+    r"(?<!\w)(?:" + "|".join(re.escape(kw) for kw in _LIQUID_CATEGORY_KEYWORDS) + r")(?!\w)",
+    re.IGNORECASE,
+)
+_EXPLICIT_WEIGHT_IN_NAME_RE = re.compile(r"\b\d+(?:[.,]\d+)?\s*(?:кг|г|гр|шт)\b", re.IGNORECASE)
+_EXPLICIT_LITER_IN_NAME_RE = re.compile(r"\b\d+(?:[.,]\d+)?\s*(?:л|мл)\b", re.IGNORECASE)
+_SOLID_PROTECTED_RE = re.compile(
+    r"(?:в\s+(?:легком\s+|лёгком\s+|винном\s+|собственном\s+)?(?:сиропе|уксусе|соусе|соку)"
+    r"|для\s+сока|с/м|свежеморожен|быстрозаморожен|заморожен|сушен|сушён|сгущен|сгущён|в\s+каллетах)",
+    re.IGNORECASE,
+)
+_BASELINE_DEMO_CATALOG: tuple[dict[str, Any], ...] = (
+    {
+        "sku_id": "BASE-CABBAGE",
+        "name": "Капуста белокочанная свежая 1кг",
+        "base_unit": "кг",
+        "price": 45.0,
+        "aliases": ["капуста белокочанная", "капуста"],
+        "conversion_rates": {"кг": 1.0, "ящ": 15.0, "сет": 20.0},
+    },
+    {
+        "sku_id": "BASE-FRIES",
+        "name": "Картофель фри замороженный 9x9 мм Farm Frites 1кг",
+        "base_unit": "кг",
+        "price": 260.0,
+        "aliases": ["картофель фри", "картошка фри", "фри"],
+        "conversion_rates": {"кг": 1.0, "пак": 2.5, "пакет": 2.5, "кор": 10.0},
+    },
+)
+
+
+def _enforce_category_unit(name: str, base_unit: str) -> tuple[str, str]:
+    """Гарантирует корректную единицу измерения без ложной подмены весовых/консервированных товаров на литры."""
+    name_low = name.lower()
+    is_protected_solid = bool(_SOLID_PROTECTED_RE.search(name_low))
+    has_explicit_weight = bool(_EXPLICIT_WEIGHT_IN_NAME_RE.search(name_low))
+    has_explicit_liter = bool(_EXPLICIT_LITER_IN_NAME_RE.search(name_low))
+    is_liquid = not is_protected_solid and bool(_LIQUID_WHOLE_WORD_RE.search(name_low))
+    is_weight = (not is_liquid or is_protected_solid) and any(kw in name_low for kw in _WEIGHT_CATEGORY_KEYWORDS)
+
+    clean_name = name
+    unit = base_unit
+    if is_weight and unit == "л" and not has_explicit_liter:
+        unit = "кг"
+        clean_name = re.sub(r"\b1\s*л\b", "1 кг", clean_name, flags=re.IGNORECASE)
+    elif is_liquid and unit == "кг" and not has_explicit_weight and not is_protected_solid:
+        if has_explicit_liter or not is_weight:
+            unit = "л"
+    return clean_name, unit
+
+
+def generate_demo_catalog() -> list[dict[str, Any]]:
+    """Генерирует валидный тестовый прайс-лист HoReCa со строгим соответствием категорий и фасовок."""
+    specs: list[tuple[str, str, str, float, dict[str, float]]] = [
+        ("Капуста белокочанная свежая", "produce", "кг", 45.0, {"кг": 1.0, "ящ": 15.0}),
+        ("Цветная капуста свежая", "produce", "кг", 190.0, {"кг": 1.0, "ящ": 8.0}),
+        ("Виноград Кишмиш свежий", "produce", "кг", 290.0, {"кг": 1.0, "ящ": 5.0}),
+        ("Картофель фри замороженный 9x9 мм Farm Frites", "produce", "кг", 260.0, {"кг": 1.0, "пак": 2.5, "кор": 10.0}),
+        ("Картофель свежий мытый калиброванный", "produce", "кг", 65.0, {"кг": 1.0, "меш": 25.0}),
+        ("Томаты свежие розовые", "produce", "кг", 240.0, {"кг": 1.0, "ящ": 5.0}),
+        ("Масло оливковое Extra Virgin", "liquid", "л", 1200.0, {"л": 1.0, "бут": 1.0}),
+        ("Сливки Petmol 33%", "liquid", "л", 520.0, {"л": 1.0, "уп": 1.0}),
+        ("Кола 0.33 стекло", "liquid", "шт", 110.0, {"шт": 1.0, "уп": 24.0}),
+    ]
+    result: list[dict[str, Any]] = []
+    for idx, (title, category, unit, price, rates) in enumerate(specs, 1):
+        full_name = f"{title} 1{unit}" if unit in ("кг", "л") else title
+        aliases, _ = _parse_description_meta(full_name, "", base_unit=unit)
+        result.append({
+            "sku_id": f"SEED-{idx:03d}",
+            "sku": f"SEED-{idx:03d}",
+            "name": full_name,
+            "catalog_name": full_name,
+            "category": category,
+            "price": price,
+            "base_unit": unit,
+            "aliases": aliases,
+            "conversion_rates": dict(rates),
+            "unit_conversions": dict(rates),
+            "stock_quantity": DEFAULT_STOCK_QUANTITY,
+        })
+    return result
+
+
+def _ensure_baseline_items(catalog_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Добавляет обязательные базовые позиции, если они отсутствуют в каталоге."""
+    existing_names = {str(it.get("name") or "").lower() for it in catalog_items}
+    has_cabbage = any("капуста белокочанная" in n for n in existing_names)
+    has_fries = any("картофель фри" in n or "картошка фри" in n for n in existing_names)
+
+    for base in _BASELINE_DEMO_CATALOG:
+        if base["sku_id"] == "BASE-CABBAGE" and has_cabbage:
+            continue
+        if base["sku_id"] == "BASE-FRIES" and has_fries:
+            continue
+        aliases, parsed_rates = _parse_description_meta(base["name"], "", base_unit=base["base_unit"])
+        for al in base["aliases"]:
+            if al not in aliases:
+                aliases.append(al)
+        rates = {**parsed_rates, **base["conversion_rates"]}
+        catalog_items.append({
+            "sku_id": base["sku_id"],
+            "sku": base["sku_id"],
+            "bitrix_product_id": 0,
+            "name": base["name"],
+            "catalog_name": base["name"],
+            "price": base["price"],
+            "base_unit": base["base_unit"],
+            "aliases": aliases,
+            "conversion_rates": rates,
+            "unit_conversions": rates,
+            "stock_quantity": DEFAULT_STOCK_QUANTITY,
+        })
+    return catalog_items
+
+
 def _build_bitrix_catalog_items(products_b24: list[dict[str, Any]]) -> list[dict[str, Any]]:
     catalog_items: list[dict[str, Any]] = []
     for product in products_b24:
@@ -225,6 +357,11 @@ def _build_bitrix_catalog_items(products_b24: list[dict[str, Any]]) -> list[dict
             else:
                 base_unit = "шт"
 
+        # Безусловно отбрасываем все синтетические тестовые дубли вида '... #370'
+        if _SYNTHETIC_SUFFIX_RE.search(name):
+            continue
+        name, base_unit = _enforce_category_unit(name, base_unit)
+
         aliases, conversions = _parse_description_meta(name, product.get("DESCRIPTION", ""), base_unit=base_unit)
         catalog_items.append({
             "sku_id": sku_code,
@@ -239,48 +376,72 @@ def _build_bitrix_catalog_items(products_b24: list[dict[str, Any]]) -> list[dict
             "unit_conversions": conversions,
             "stock_quantity": DEFAULT_STOCK_QUANTITY,
         })
-    return catalog_items
+    return _ensure_baseline_items(catalog_items)
 
 
 async def sync_catalog_from_bitrix() -> list[dict[str, Any]]:
     """
-    Загружает номенклатуру исключительно из 1С (OData) и/или Битрикс24 без локальной базы base.csv.
+    Параллельно загружает номенклатуру из 1С (OData) и Битрикс24,
+    связывает товары с guid_1c и сохраняет локальный кэш в SQLite.
     """
     if settings.APP_ENV == "test":
         return []
 
     from app.services.client_1c_odata import fetch_1c_catalog_odata, normalize_grams_to_kg
 
-    items_1c: list[dict[str, Any]] = []
-    if (settings.ONEC_ODATA_URL or "").strip():
+    has_odata = bool((settings.ONEC_ODATA_URL or "").strip())
+    bitrix_url = (settings.BITRIX_WEBHOOK_URL or "").strip()
+    has_b24 = bool(bitrix_url and "bitrix24" in bitrix_url)
+
+    async def _safe_fetch_1c() -> list[dict[str, Any]]:
+        if not has_odata:
+            return []
         try:
-            items_1c = await fetch_1c_catalog_odata()
+            return await fetch_1c_catalog_odata()
         except Exception as exc:
             logger.warning("Не удалось загрузить номенклатуру из 1С OData: %s", sanitize_error_msg(exc))
+            return []
 
-    bitrix_url = (settings.BITRIX_WEBHOOK_URL or "").strip()
-    products_b24 = await _fetch_bitrix_products(bitrix_url) if (bitrix_url and "bitrix24" in bitrix_url) else []
+    async def _safe_fetch_b24() -> list[dict[str, Any]]:
+        if not has_b24:
+            return []
+        return await _fetch_bitrix_products(bitrix_url)
 
-    if items_1c:
-        if products_b24:
-            b24_map = {(p.get("NAME") or "").strip().lower(): p for p in products_b24}
-            for it in items_1c:
-                if prod := b24_map.get(it["name"].lower().strip()):
-                    b24_id = prod.get("ID")
-                    if str(b24_id).isdigit():
-                        it["bitrix_product_id"] = int(b24_id)
-        return items_1c
+    items_1c, products_b24 = await asyncio.gather(_safe_fetch_1c(), _safe_fetch_b24())
+
+    guid_by_norm_name: dict[str, str] = {}
+    for it_1c in items_1c:
+        g = str(it_1c.get("sku_id") or "").strip()
+        n = str(it_1c.get("name") or "").strip().lower().replace("ё", "е")
+        if g and n:
+            guid_by_norm_name[n] = g
 
     if products_b24:
         b24_items = _build_bitrix_catalog_items(products_b24)
+        linked_1c = 0
         for it in b24_items:
             u, p, rates = normalize_grams_to_kg(it["name"], it["price"], it["base_unit"], it.get("conversion_rates"))
             it["base_unit"] = u
             it["price"] = p
             it["conversion_rates"] = rates
             it["unit_conversions"] = rates
-        logger.info("Загружено %d товаров из Битрикс24 (граммовки переведены в кг)", len(b24_items))
+            norm_n = str(it["name"]).strip().lower().replace("ё", "е")
+            if norm_n in guid_by_norm_name:
+                it["guid_1c"] = guid_by_norm_name[norm_n]
+                linked_1c += 1
+        logger.info(
+            "Загружено %d товаров из Битрикс24 (связано с 1С GUID: %d)",
+            len(b24_items),
+            linked_1c,
+        )
+        await save_products_cache(b24_items)
         return b24_items
+
+    if items_1c:
+        for it_1c in items_1c:
+            it_1c.setdefault("guid_1c", it_1c.get("sku_id"))
+        await save_products_cache(items_1c)
+        return items_1c
 
     logger.warning("Ни 1С OData, ни Битрикс24 не вернули номенклатуру.")
     return []

@@ -1,0 +1,25 @@
+[data-media]:empty,
+[data-media-fallback][hidden] {
+  display: none !important;
+}
+.approved-media {
+  display: grid;
+  gap: .5rem;
+  margin: .75rem 0;
+  min-width: 0;
+}
+.approved-media :is(img, video) {
+  display: block;
+  width: auto;
+  max-width: 100%;
+  max-height: min(66vh, 42rem);
+  object-fit: contain;
+}
+.approved-media audio {
+  width: 100%;
+  min-width: 0;
+}
+.approved-media figcaption {
+  font-size: .85rem;
+  line-height: 1.4;
+}

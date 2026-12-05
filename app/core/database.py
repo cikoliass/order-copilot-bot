@@ -3,7 +3,7 @@ import logging
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Optional
-from sqlalchemy import Boolean, DateTime, Float, Integer, String, Text, select, text, update
+from sqlalchemy import Boolean, DateTime, Float, Integer, String, Text, UniqueConstraint, select, text, update
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -97,10 +97,122 @@ class OrderOutbox(Base):
     next_retry_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, index=True)
 
 
+class ProductRecord(Base):
+    """Локальный кэш каталога номенклатуры (SKU, цены, единицы, фасовки, синонимы, GUID 1С)."""
+    __tablename__ = "products"
+
+    sku_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    b24_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    guid_1c: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    name: Mapped[str] = mapped_column(String(512), index=True)
+    base_unit: Mapped[str] = mapped_column(String(32), default="шт")
+    price: Mapped[float] = mapped_column(Float, default=0.0)
+    stock_quantity: Mapped[float] = mapped_column(Float, default=999.0)
+    pack_multiple: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    aliases_json: Mapped[str] = mapped_column(Text, default="[]")
+    conversion_rates_json: Mapped[str] = mapped_column(Text, default="{}")
+    analogs_json: Mapped[str] = mapped_column(Text, default="[]")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class SlangSynonym(Base):
+    """Самообучающийся мульти-тенантный словарь кухонного сленга и синонимов."""
+    __tablename__ = "slang_synonyms"
+    __table_args__ = (
+        UniqueConstraint("distributor_id", "scope_key", "slang_term", name="uq_slang_scope_term"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    distributor_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    scope_key: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
+    slang_term: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    canonical_term: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    target_sku_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    confirm_count: Mapped[int] = mapped_column(Integer, default=1)
+    is_pinned: Mapped[bool] = mapped_column(Boolean, default=False)
+    pending_sku_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    pending_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class UnmatchedTerm(Base):
+    """Лог нераспознанных фраз (NOT_FOUND) по дистрибьюторам для аналитики пробелов словаря."""
+    __tablename__ = "unmatched_terms"
+    __table_args__ = (
+        UniqueConstraint("distributor_id", "raw_phrase", name="uq_unmatched_dist_phrase"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    distributor_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True, default="default")
+    raw_phrase: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    hit_count: Mapped[int] = mapped_column(Integer, default=1)
+    last_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+def _migrate_slang_synonyms_sqlite(sync_conn: Connection) -> None:
+    """Idempotent-миграция старой таблицы slang_synonyms (PK=scope::term) в мульти-тенантную схему."""
+    res = sync_conn.execute(text("PRAGMA table_info(slang_synonyms)"))
+    cols = {row[1] for row in res.fetchall()}
+    if not cols or "distributor_id" in cols:
+        return
+
+    logger.info("🔄 Миграция таблицы slang_synonyms на мульти-тенантную схему...")
+    old_rows = sync_conn.execute(
+        text("SELECT slang_term, canonical_term, target_sku_id, usage_count, created_at, updated_at FROM slang_synonyms")
+    ).fetchall()
+
+    sync_conn.execute(text("DROP TABLE IF EXISTS slang_synonyms_legacy"))
+    sync_conn.execute(text("ALTER TABLE slang_synonyms RENAME TO slang_synonyms_legacy"))
+    sync_conn.execute(text("DROP INDEX IF EXISTS ix_slang_synonyms_canonical_term"))
+    sync_conn.execute(text("DROP INDEX IF EXISTS ix_slang_synonyms_distributor_id"))
+    sync_conn.execute(text("DROP INDEX IF EXISTS ix_slang_synonyms_scope_key"))
+    sync_conn.execute(text("DROP INDEX IF EXISTS ix_slang_synonyms_slang_term"))
+    SlangSynonym.__table__.create(sync_conn)
+
+    for raw_term, canon_term, target_sku_id, usage_count, created_at, updated_at in old_rows:
+        raw_s = str(raw_term or "").strip().lower().replace("ё", "е")
+        if not raw_s or not canon_term:
+            continue
+        if "::" in raw_s:
+            old_scope, clean_term = raw_s.split("::", 1)
+            dist_id: Optional[str] = "default"
+            scope_k: Optional[str] = old_scope.strip()[:128] or None
+            term_s = clean_term.strip()[:128]
+        else:
+            dist_id = None
+            scope_k = None
+            term_s = raw_s[:128]
+        if not term_s:
+            continue
+        sync_conn.execute(
+            text(
+                "INSERT OR IGNORE INTO slang_synonyms "
+                "(distributor_id, scope_key, slang_term, canonical_term, target_sku_id, confirm_count, is_pinned, pending_sku_id, pending_count, created_at, updated_at) "
+                "VALUES (:dist_id, :scope_k, :term_s, :canon, :sku, :cnt, 0, NULL, 0, :c_at, :u_at)"
+            ),
+            {
+                "dist_id": dist_id,
+                "scope_k": scope_k,
+                "term_s": term_s,
+                "canon": str(canon_term).strip()[:255],
+                "sku": target_sku_id,
+                "cnt": int(usage_count or 1),
+                "c_at": created_at or _utcnow(),
+                "u_at": updated_at or _utcnow(),
+            },
+        )
+    sync_conn.execute(text("DROP TABLE IF EXISTS slang_synonyms_legacy"))
+    logger.info("✅ Миграция slang_synonyms завершена: перенесено %d записей.", len(old_rows))
+
+
 def _migrate_sqlite_schema(sync_conn: Connection) -> None:
-    """Автоматическая миграция для SQLite при наличии старой структуры таблиц."""
+    """Автоматическая миграция для SQLite при наличии старой структуры таблиц и включение WAL."""
     if sync_conn.dialect.name != "sqlite":
         return
+    sync_conn.execute(text("PRAGMA journal_mode=WAL"))
+    sync_conn.execute(text("PRAGMA synchronous=NORMAL"))
+    sync_conn.execute(text(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_SECONDS * 1000}"))
     result = sync_conn.execute(text("PRAGMA table_info(orders)"))
     existing_columns = {row[1] for row in result.fetchall()}
     if existing_columns:
@@ -112,6 +224,8 @@ def _migrate_sqlite_schema(sync_conn: Connection) -> None:
     outbox_cols = {row[1] for row in outbox_res.fetchall()}
     if outbox_cols and "lease_token" not in outbox_cols:
         sync_conn.execute(text("ALTER TABLE order_outbox ADD COLUMN lease_token VARCHAR(64) DEFAULT NULL"))
+
+    _migrate_slang_synonyms_sqlite(sync_conn)
 
 
 async def init_db() -> None:
@@ -592,3 +706,241 @@ async def delete_user_order(session_id: str, order_id: int) -> bool:
     except SQLAlchemyError as exc:
         logger.warning("Не удалось удалить заказ #%s: %s", order_id, sanitize_error_msg(exc))
         return False
+
+
+async def save_products_cache(items: list[dict[str, Any]]) -> None:
+    """Атомарно обновляет локальный SQLite-кэш каталога товаров (таблица products)."""
+    if not items:
+        return
+    try:
+        async with async_session_factory() as session:
+            await session.execute(text("DELETE FROM products"))
+            now = _utcnow()
+            seen: set[str] = set()
+            records: list[ProductRecord] = []
+            for it in items:
+                sku_id = str(it.get("sku_id") or it.get("sku") or "").strip()
+                if not sku_id or sku_id in seen:
+                    continue
+                seen.add(sku_id)
+                raw_b24 = it.get("bitrix_product_id") or it.get("b24_id")
+                b24_id = int(raw_b24) if raw_b24 is not None and str(raw_b24).isdigit() else None
+                records.append(
+                    ProductRecord(
+                        sku_id=sku_id,
+                        b24_id=b24_id,
+                        guid_1c=(str(it.get("guid_1c")).strip() if it.get("guid_1c") else None),
+                        name=str(it.get("name") or it.get("catalog_name") or "Товар")[:512],
+                        base_unit=str(it.get("base_unit") or "шт")[:32],
+                        price=float(it.get("price") or 0.0),
+                        stock_quantity=float(it.get("stock_quantity") if it.get("stock_quantity") is not None else 999.0),
+                        pack_multiple=(float(it["pack_multiple"]) if it.get("pack_multiple") is not None else None),
+                        aliases_json=json.dumps(it.get("aliases") or [], ensure_ascii=False),
+                        conversion_rates_json=json.dumps(
+                            it.get("conversion_rates") or it.get("unit_conversions") or {}, ensure_ascii=False
+                        ),
+                        analogs_json=json.dumps(it.get("analogs") or [], ensure_ascii=False),
+                        updated_at=now,
+                    )
+                )
+            session.add_all(records)
+            await session.commit()
+            logger.info("Кэш каталога в SQLite обновлён: %d товаров.", len(records))
+    except SQLAlchemyError as exc:
+        logger.warning("Не удалось сохранить кэш каталога в SQLite: %s", sanitize_error_msg(exc))
+
+
+async def load_products_cache() -> list[dict[str, Any]]:
+    """Быстрая загрузка каталога товаров из локальной таблицы products в SQLite."""
+    try:
+        async with async_session_factory() as session:
+            rows = (await session.execute(select(ProductRecord))).scalars().all()
+            result: list[dict[str, Any]] = []
+            for r in rows:
+                try:
+                    aliases = json.loads(r.aliases_json) if r.aliases_json else []
+                except ValueError:
+                    aliases = []
+                try:
+                    rates = json.loads(r.conversion_rates_json) if r.conversion_rates_json else {}
+                except ValueError:
+                    rates = {}
+                try:
+                    analogs = json.loads(r.analogs_json) if r.analogs_json else []
+                except ValueError:
+                    analogs = []
+                result.append({
+                    "sku_id": r.sku_id,
+                    "sku": r.sku_id,
+                    "bitrix_product_id": r.b24_id or 0,
+                    "guid_1c": r.guid_1c,
+                    "name": r.name,
+                    "catalog_name": r.name,
+                    "base_unit": r.base_unit,
+                    "price": r.price,
+                    "stock_quantity": r.stock_quantity,
+                    "pack_multiple": r.pack_multiple,
+                    "aliases": aliases,
+                    "conversion_rates": rates,
+                    "unit_conversions": rates,
+                    "analogs": analogs,
+                })
+            return result
+    except SQLAlchemyError as exc:
+        logger.warning("Не удалось загрузить кэш каталога из SQLite: %s", sanitize_error_msg(exc))
+        return []
+
+
+async def load_slang_synonyms() -> list[dict[str, Any]]:
+    """Загружает все синонимы сленга из таблицы slang_synonyms для партиционированного RAM-кэша."""
+    try:
+        async with async_session_factory() as session:
+            rows = (await session.execute(select(SlangSynonym))).scalars().all()
+            return [
+                {
+                    "distributor_id": r.distributor_id,
+                    "scope_key": r.scope_key,
+                    "slang_term": r.slang_term,
+                    "canonical_term": r.canonical_term,
+                    "target_sku_id": r.target_sku_id,
+                    "confirm_count": int(r.confirm_count or 0),
+                    "is_pinned": bool(r.is_pinned),
+                    "pending_sku_id": r.pending_sku_id,
+                    "pending_count": int(r.pending_count or 0),
+                }
+                for r in rows
+                if r.slang_term and r.canonical_term
+            ]
+    except SQLAlchemyError as exc:
+        logger.warning("Не удалось загрузить словарь сленга из БД: %s", sanitize_error_msg(exc))
+        return []
+
+
+def _slang_scope_filter(distributor_id: Optional[str], scope_key: Optional[str], clean_slang: str):
+    dist_cond = (
+        SlangSynonym.distributor_id.is_(None)
+        if distributor_id is None
+        else SlangSynonym.distributor_id == distributor_id
+    )
+    scope_cond = (
+        SlangSynonym.scope_key.is_(None)
+        if scope_key is None
+        else SlangSynonym.scope_key == scope_key
+    )
+    return (dist_cond, scope_cond, SlangSynonym.slang_term == clean_slang)
+
+
+async def upsert_slang_synonym(
+    slang_term: str,
+    canonical_term: str,
+    target_sku_id: Optional[str] = None,
+    *,
+    distributor_id: Optional[str] = None,
+    scope_key: Optional[str] = None,
+    confirm_count: int = 1,
+    is_pinned: bool = False,
+    pending_sku_id: Optional[str] = None,
+    pending_count: int = 0,
+) -> None:
+    """Сохраняет или обновляет мульти-тенантную запись в slang_synonyms."""
+    clean_slang = " ".join(slang_term.strip().lower().replace("ё", "е").split())[:128]
+    clean_canon = canonical_term.strip()[:255]
+    if not clean_slang or not clean_canon or clean_slang == clean_canon.lower().replace("ё", "е"):
+        return
+    clean_dist = (distributor_id.strip()[:64] or None) if distributor_id else None
+    clean_scope = (scope_key.strip()[:128] or None) if scope_key else None
+    try:
+        async with async_session_factory() as session:
+            stmt = select(SlangSynonym).where(*_slang_scope_filter(clean_dist, clean_scope, clean_slang))
+            existing = (await session.execute(stmt)).scalars().first()
+            if existing:
+                existing.canonical_term = clean_canon
+                existing.target_sku_id = target_sku_id
+                existing.confirm_count = int(confirm_count)
+                existing.is_pinned = bool(is_pinned)
+                existing.pending_sku_id = pending_sku_id
+                existing.pending_count = int(pending_count)
+                existing.updated_at = _utcnow()
+            else:
+                session.add(
+                    SlangSynonym(
+                        distributor_id=clean_dist,
+                        scope_key=clean_scope,
+                        slang_term=clean_slang,
+                        canonical_term=clean_canon,
+                        target_sku_id=target_sku_id,
+                        confirm_count=int(confirm_count),
+                        is_pinned=bool(is_pinned),
+                        pending_sku_id=pending_sku_id,
+                        pending_count=int(pending_count),
+                    )
+                )
+            await session.commit()
+    except SQLAlchemyError as exc:
+        logger.warning("Не удалось сохранить синоним '%s' в БД: %s", clean_slang, sanitize_error_msg(exc))
+
+
+async def clear_slang_target_sku(
+    slang_term: str,
+    *,
+    distributor_id: Optional[str] = None,
+    scope_key: Optional[str] = None,
+) -> None:
+    """Очищает устаревший target_sku_id у записи синонима, сохраняя canonical_term для текстового поиска."""
+    clean_slang = " ".join(slang_term.strip().lower().replace("ё", "е").split())[:128]
+    if not clean_slang:
+        return
+    clean_dist = (distributor_id.strip()[:64] or None) if distributor_id else None
+    clean_scope = (scope_key.strip()[:128] or None) if scope_key else None
+    try:
+        async with async_session_factory() as session:
+            stmt = select(SlangSynonym).where(*_slang_scope_filter(clean_dist, clean_scope, clean_slang))
+            existing = (await session.execute(stmt)).scalars().first()
+            if existing and existing.target_sku_id is not None:
+                existing.target_sku_id = None
+                existing.updated_at = _utcnow()
+                await session.commit()
+    except SQLAlchemyError as exc:
+        logger.warning("Не удалось очистить устаревший target_sku_id для '%s': %s", clean_slang, sanitize_error_msg(exc))
+
+
+async def log_unmatched_term(distributor_id: Optional[str], raw_phrase: str) -> None:
+    """Атомарно логирует нераспознанную фразу (NOT_FOUND) в таблицу unmatched_terms (hit_count + 1)."""
+    clean_phrase = " ".join((raw_phrase or "").strip().lower().replace("ё", "е").split())[:255]
+    if not clean_phrase or len(clean_phrase) < 2:
+        return
+    clean_dist = (distributor_id or "default").strip()[:64] or "default"
+    now = _utcnow()
+    try:
+        async with async_session_factory() as session:
+            if _is_sqlite:
+                await session.execute(
+                    text(
+                        "INSERT INTO unmatched_terms (distributor_id, raw_phrase, hit_count, last_seen) "
+                        "VALUES (:dist, :phrase, 1, :now) "
+                        "ON CONFLICT(distributor_id, raw_phrase) DO UPDATE SET "
+                        "hit_count = unmatched_terms.hit_count + 1, last_seen = :now"
+                    ),
+                    {"dist": clean_dist, "phrase": clean_phrase, "now": now},
+                )
+            else:
+                stmt = select(UnmatchedTerm).where(
+                    UnmatchedTerm.distributor_id == clean_dist,
+                    UnmatchedTerm.raw_phrase == clean_phrase,
+                )
+                existing = (await session.execute(stmt)).scalars().first()
+                if existing:
+                    existing.hit_count = (existing.hit_count or 0) + 1
+                    existing.last_seen = now
+                else:
+                    session.add(
+                        UnmatchedTerm(
+                            distributor_id=clean_dist,
+                            raw_phrase=clean_phrase,
+                            hit_count=1,
+                            last_seen=now,
+                        )
+                    )
+            await session.commit()
+    except SQLAlchemyError as exc:
+        logger.warning("Не удалось залогировать нераспознанную фразу '%s': %s", clean_phrase, sanitize_error_msg(exc))

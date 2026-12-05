@@ -46,6 +46,12 @@ ALLOWED_MEDIA_SUFFIXES: tuple[str, ...] = (
     ".vkuseraudio.net",
     ".greenapi.com",
     ".green-api.com",
+    ".max.ru",
+    ".oneme.ru",
+    ".mycdn.me",
+    ".okcdn.ru",
+    ".vkcdn.ru",
+    ".tamtam.chat",
 )
 
 _IPV6_NAT64_NET = ipaddress.IPv6Network("64:ff9b::/96")

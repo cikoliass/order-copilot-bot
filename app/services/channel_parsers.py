@@ -11,7 +11,7 @@ MAX_FIELD_LEN = 256
 GREEN_API_PREFIX_LEN = 4
 
 _VK_VOICE_ATTACHMENT_TYPES = ("audio_message", "doc")
-_MAX_AUDIO_ATTACHMENT_TYPES = ("audio", "voice", "file")
+_MAX_AUDIO_ATTACHMENT_TYPES = ("audio", "voice", "file", "audio_message", "video")
 _WA_BUTTON_RESPONSE_TYPES = (
     "buttonsResponseMessage",
     "templateButtonReplyMessage",

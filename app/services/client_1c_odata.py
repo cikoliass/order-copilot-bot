@@ -165,6 +165,12 @@ async def resolve_1c_product_guid(
     clean_sku = (sku_id or "").strip()
     if _GUID_RE.match(clean_sku):
         return clean_sku
+    if clean_sku:
+        from app.services.matcher import catalog_matcher
+
+        sku_obj = catalog_matcher.get_sku_by_id(clean_sku)
+        if sku_obj and sku_obj.guid_1c and _GUID_RE.match(sku_obj.guid_1c):
+            return sku_obj.guid_1c
 
     if not odata_url or not auth:
         odata_url, auth = _get_odata_config()
